@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { watch } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { ProjectReview } from '../runtime/project-review.mjs';
+import { request as ownerRequest, socketPaths } from '../runtime/local-client.mjs';
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), root = path.join(desktop, 'runtime-dist');
+const fixture = await mkdtemp(path.join(os.tmpdir(), 'studio-parallel-acp-')), data = path.join(fixture, 'data'), native = path.join(fixture, 'native');
+const capture = path.join(fixture, 'prompts.jsonl'), gate = path.join(fixture, 'release');
+await mkdir(data); await mkdir(native); await writeFile(capture, '');
+const sentinels = [path.join(native, '.codex/sessions/preserved.jsonl'), path.join(native, '.dsh/sessions/preserved.jsonl'), path.join(fixture, 'unrelated/preserved.txt')];
+for (const file of sentinels) { await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, 'synthetic preserved data'); }
+const projectPath = path.join(fixture, 'project'); await mkdir(projectPath);
+const git = new ProjectReview({ dataDir: data, projects: async () => [], addProject: async () => [] });
+await git.command(projectPath, ['init']); await git.command(projectPath, ['config', 'user.name', 'Synthetic']); await git.command(projectPath, ['config', 'user.email', 'synthetic@invalid.local']); await git.command(projectPath, ['config', 'core.autocrlf', 'false']);
+await writeFile(path.join(projectPath, 'baseline.txt'), 'baseline'); await git.command(projectPath, ['add', '.']); await git.command(projectPath, ['commit', '-m', 'Synthetic baseline']);
+await writeFile(path.join(projectPath, 'personal.txt'), 'original dirty artifact');
+const beforeStatus = await git.command(projectPath, ['status', '--porcelain=v1', '-z']), beforeIndex = await readFile(path.join(projectPath, '.git/index'));
+const child = spawn(path.join(root, 'node.exe'), [path.join(root, 'bridge.mjs')], { env: { ...process.env, LODY_DATA_DIR: data, AGENT_STUDIO_NATIVE_HOME: native }, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+const exited = once(child, 'exit'), pending = new Map(); let sequence = 0;
+createInterface({ input: child.stdout }).on('line', (line) => { const value = JSON.parse(line), entry = pending.get(value.id); if (!entry) return; pending.delete(value.id); clearTimeout(entry.timer); value.ok ? entry.resolve(value.result) : entry.reject(Error(value.error)); });
+child.on('exit', () => { for (const entry of pending.values()) { clearTimeout(entry.timer); entry.reject(Error('Fixture bridge exited')); } pending.clear(); });
+function request(action, payload) { return new Promise((resolve, reject) => { const id = ++sequence, timer = setTimeout(() => { pending.delete(id); reject(Error(`Timeout ${action}`)); }, 90000); pending.set(id, { resolve, reject, timer }); child.stdin.write(`${JSON.stringify({ id, action, payload })}\n`); }); }
+async function untilFile(predicate) {
+  return new Promise((resolve, reject) => {
+    let reading = false, again = false;
+    const timer = setTimeout(() => { watcher.close(); reject(Error('Synthetic state did not reach expected boundary')); }, 90000);
+    const check = async () => {
+      if (reading) { again = true; return; } reading = true;
+      try { if (await predicate()) { clearTimeout(timer); watcher.close(); resolve(); } }
+      catch (error) { if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code) && !(error instanceof SyntaxError)) { clearTimeout(timer); watcher.close(); reject(error); } }
+      finally { reading = false; if (again) { again = false; void check(); } }
+    };
+    const watcher = watch(data, { recursive: true }, () => { void check(); }); const captureWatcher = watch(capture, () => { void check(); });
+    watcher.on('close', () => captureWatcher.close()); void check();
+  });
+}
+const checks = [];
+try {
+  assert.equal((await request('start')).state, 'ready');
+  const projects = await request('addProject', { path: projectPath }), project = projects.find((row) => row.name === 'project'); assert.ok(project);
+  const agents = [];
+  for (const role of ['one', 'two', 'reviewer']) agents.push(await request('chatAddAgent', { name: `Synthetic ${role}`, agentType: 'codex', cliType: 'custom', customAcp: { command: path.join(root, 'node.exe'), args: [path.join(desktop, 'tests/fixtures/parallel-acp.mjs'), role, capture, gate] } }));
+  const id = randomUUID();
+  const projectContext = await request('parallel', { action: 'projectContext', projectId: project.id });
+  await request('parallel', { action: 'saveProjectContext', projectId: project.id, expectedRevision: 0, context: { ...projectContext.fields, decisions: 'PROJECT_CONTEXT_20_INITIAL' } });
+  await request('parallel', { action: 'start', id, projectId: project.id, goal: 'SYNTHETIC_PARALLEL_GOAL', reviewBudget: 1, notes: 'INITIAL_SHARED_NOTE_17', steps: agents.slice(0, 2).map((agent) => ({ configId: agent.id, instruction: `Perform ${agent.name}` })), reviewer: { configId: agents[2].id, instruction: 'Verify merged branch files and shared visible outputs' } });
+  await untilFile(async () => (await readFile(capture, 'utf8')).trim().split('\n').filter(Boolean).length === 2);
+  const concurrent = (await readFile(capture, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(new Set(concurrent.map((row) => row.role)), new Set(['one', 'two']));
+  assert.notEqual(concurrent[0].cwd, concurrent[1].cwd); assert.ok(concurrent.every((row) => row.prompt.includes('SYNTHETIC_PARALLEL_GOAL') && row.cwd.includes('desktop-worktrees')));
+  checks.push('two real synthetic ACP processes receive distinct worktrees before either prompt is released');
+  const paused = await request('parallel', { action: 'pause', id }); assert.equal(paused.run.state, 'paused');
+  const legacyBytes = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 10]); await writeFile(path.join(paused.run.lanes[0].path, 'legacy.txt'), legacyBytes);
+  assert.ok(concurrent.every((row) => row.prompt.includes('INITIAL_SHARED_NOTE_17')));
+  const frozenInitial = await request('parallel', { action: 'input', id, turnId: paused.run.steps[0].turnId }); assert.equal(frozenInitial.notes.revision, 1);
+  assert.equal(frozenInitial.projectContext.revision, 1); assert.ok(frozenInitial.input.text.includes('PROJECT_CONTEXT_20_INITIAL'));
+  await request('parallel', { action: 'saveProjectContext', projectId: project.id, expectedRevision: 1, context: { ...projectContext.fields, decisions: 'PROJECT_CONTEXT_20_UPDATED' } });
+  await request('parallel', { action: 'notes', id, expectedRevision: 1, notes: 'UPDATED_SHARED_NOTE_17' });
+  assert.deepEqual(await request('parallel', { action: 'input', id, turnId: paused.run.steps[0].turnId }), frozenInitial);
+  await assert.rejects(request('chatSend', { sessionId: paused.run.steps[0].sessionId, turnId: randomUUID(), configId: agents[0].id, projectId: paused.run.lanes[0].projectId, text: 'must not enter branch' }), /并行任务管理/);
+  checks.push('manual input cannot bypass the parallel branch owner');
+  await writeFile(gate, 'release'); await request('parallel', { action: 'resume', id });
+  await untilFile(async () => JSON.parse(await readFile(path.join(data, 'desktop-parallel.json'), 'utf8')).runs.find((run) => run.id === id)?.steps[0].phase === 'completed');
+  await writeFile(path.join(fixture, 'fail-two'), 'fail');
+  await untilFile(async () => { const run = JSON.parse(await readFile(path.join(data, 'desktop-parallel.json'), 'utf8')).runs.find((row) => row.id === id); return run.state === 'paused' && run.steps[1].phase === 'failed'; });
+  const failed = (await request('parallel', { action: 'list', id })).run, retryId = randomUUID();
+  // The workflow's failure receipt can precede Core's idle/release receipt.
+  const catalog = JSON.parse(await readFile(path.join(data, 'workspace-catalog.json'), 'utf8'));
+  const workspaceId = catalog.workspaces.find((row) => row.state === 'active').workspaceId;
+  await untilFile(async () => {
+    const page = await request('chatRead', { sessionId: failed.steps[1].sessionId });
+    if (page.meta.status?.type !== 'idle' || page.meta.latestGoal?.status === 'active') return false;
+    assert.equal(page.turns.findLast((turn) => turn.role === 'user')?.id, failed.steps[1].turnId);
+    const replies = page.turns.filter((turn) => turn.role === 'assistant' && turn.userTurnId === failed.steps[1].turnId);
+    if (replies.some((turn) => turn.items?.some((item) => item.permissionRequest && !item.permissionRequest.outcome))) return false;
+    const sessionId = replies.find((turn) => turn.agent)?.agent.sessionId || failed.steps[1].sessionId;
+    const live = await ownerRequest(socketPaths(data).control, '/machine-rpc', { method: 'session/get-active-invocation-context', machineId: catalog.machine.machineId, workspaceId, params: { sessionId } });
+    assert.equal(live.ok, true);
+    return !live.result.active && live.result.nativeWork === null;
+  });
+  const retry = { action: 'retry', id, index: 1, expectedTurnId: failed.steps[1].turnId, turnId: retryId, instruction: 'SYNTHETIC_RETRY: Complete only the failed branch using the successful sibling result' };
+  await request('parallel', retry); await request('parallel', retry);
+
+  await untilFile(async () => JSON.parse(await readFile(path.join(data, 'desktop-parallel.json'), 'utf8')).runs.find((run) => run.id === id)?.state === 'completed');
+  const result = await request('parallel', { action: 'list', id }), final = result.run;
+  assert.ok(final.steps.every((step) => step.phase === 'completed')); assert.equal(final.reviewer.phase, 'completed');
+  const prompts = (await readFile(capture, 'utf8')).trim().split('\n').map(JSON.parse); assert.equal(prompts.length, 5);
+  assert.equal(final.autoReviewsUsed, 1); assert.equal(final.reviewOutcome.status, 'ready'); assert.equal(await readFile(path.join(final.review.path, 'auto-fixed.txt'), 'utf8'), 'bounded automatic repair');
+  checks.push('opted-in review issues trigger one durable repair input in the same private worktree and stop at the configured cap without automatic acceptance');
+  assert.match(prompts[3].prompt, /RESULT_one[\s\S]*RESULT_two/); assert.equal(await readFile(path.join(final.review.path, 'verified.txt'), 'utf8'), 'both branches verified');
+  assert.equal(prompts.filter((row) => row.role === 'one').length, 1); assert.equal(final.steps[1].attempts[0].turnId, failed.steps[1].turnId); assert.equal(final.steps[1].sessionId, failed.steps[1].sessionId);
+  const retryInput = await request('parallel', { action: 'input', id, turnId: retryId }); assert.equal(retryInput.notes.revision, 2); assert.ok(retryInput.input.text.includes('UPDATED_SHARED_NOTE_17'));
+  assert.equal(retryInput.projectContext.revision, 2); assert.ok(retryInput.input.text.includes('PROJECT_CONTEXT_20_UPDATED'));
+  checks.push('versioned project context reaches future parallel inputs while preceding frozen snapshots retain the original structured project fields');
+  checks.push('shared notes reach future ACP inputs while frozen inputs retain their original note versions');
+  checks.push('a failed ACP branch retries in its existing worktree with healthy sibling context without rerunning that sibling');
+  checks.push('both branch artifacts are merged into a third worktree and the real reviewer peer receives their visible context and validates files');
+  const results = await request('parallel', { action: 'results', id }); assert.equal(results.steps.length, 3); assert.match(results.steps[2].text, /RESULT_reviewer/);
+  assert.ok((await request('projectReview', { action: 'changes', projectId: final.review.projectId })).files.some((row) => row.file === 'verified.txt'));
+  assert.equal((await request('projectReview', { action: 'read', projectId: final.review.projectId, file: 'one.txt' })).text, 'branch one');
+  checks.push('file and current diff review operate through registered worktree identities with branch and reviewer provenance');
+  const audit = await request('parallel', { action: 'review', id });
+  assert.ok(audit.review.files.some((row) => row.file === 'one.txt')); assert.ok(audit.review.files.some((row) => row.file === 'verified.txt')); assert.equal(audit.review.unmerged.length, 0);
+  await request('parallel', { action: 'accept', id, expectedTurnId: final.reviewer.turnId, tree: audit.review.tree });
+  const firstDelivery = await request('parallel', { action: 'deliver', id, expectedTurnId: final.reviewer.turnId, tree: audit.review.tree, deliveryId: randomUUID() });
+  checks.push('explicit acceptance retains the complete candidate tree without changing source files or creating a commit');
+  await request('parallel', { action: 'notes', id, expectedRevision: 2, notes: 'FINAL_SHARED_NOTE_17' });
+  const revisionId = randomUUID(), revision = { action: 'revise', id, expectedTurnId: final.reviewer.turnId, turnId: revisionId, instruction: 'SYNTHETIC_REVISION_REQUEST: Validate previous reviewer result and add revised.txt' };
+  const revised = await request('parallel', revision); assert.equal(revised.run.reviewer.sessionId, final.reviewer.sessionId); assert.equal(revised.run.acceptance, undefined);
+  await request('parallel', revision);
+  await untilFile(async () => { const current = JSON.parse(await readFile(path.join(data, 'desktop-parallel.json'), 'utf8')).runs.find((row) => row.id === id); return current.reviewer.turnId === revisionId && current.state === 'completed'; });
+  assert.equal(await readFile(path.join(final.review.path, 'revised.txt'), 'utf8'), 'follow-up review verified');
+  const revisedPrompts = (await readFile(capture, 'utf8')).trim().split('\n').map(JSON.parse); assert.equal(revisedPrompts.length, 6); assert.match(revisedPrompts.at(-1).prompt, /SYNTHETIC_REVISION_REQUEST[\s\S]*RESULT_reviewer/);
+  assert.ok(revisedPrompts.at(-1).prompt.includes('FINAL_SHARED_NOTE_17'));
+  const revisedRun = (await request('parallel', { action: 'list', id })).run; assert.equal(revisedRun.reviewHistory.at(-1).turnId, final.reviewer.turnId);
+  const freshAudit = await request('parallel', { action: 'review', id }); assert.notEqual(freshAudit.review.tree, audit.review.tree);
+  await assert.rejects(request('parallel', { action: 'accept', id, expectedTurnId: revisionId, tree: audit.review.tree }), /文件已变化/);
+  await request('parallel', { action: 'accept', id, expectedTurnId: revisionId, tree: freshAudit.review.tree });
+  const deliveryRequest = { action: 'deliver', id, expectedTurnId: revisionId, tree: freshAudit.review.tree, deliveryId: randomUUID() };
+  const delivery = await request('parallel', deliveryRequest);
+  assert.deepEqual(await readFile(path.join(final.review.path, 'legacy.txt')), legacyBytes);
+  assert.match(delivery.report, /RESULT_one[\s\S]*RESULT_two[\s\S]*RESULT_reviewer/);
+  assert.ok(!delivery.report.includes('FINAL_SHARED_NOTE_17') && !delivery.report.includes('INITIAL_SHARED_NOTE_17'));
+  const manifest = JSON.parse(await readFile(path.join(delivery.folder, 'manifest.json'), 'utf8')); assert.equal(manifest.tree, freshAudit.review.tree); assert.equal(manifest.sources.length, 3);
+  assert.match(await readFile(path.join(delivery.folder, 'changes.patch'), 'utf8'), /revised.txt/);
+  assert.deepEqual(await request('parallel', deliveryRequest), delivery);
+  assert.deepEqual(await request('parallel', { action: 'delivery', id, deliveryId: firstDelivery.deliveryId }), firstDelivery);
+  checks.push('accepted delivery contains exact-tree patch, visible-source report and checksums without separately exporting shared notes or dispatching a model');
+  checks.push('a fresh revision input reuses the same private reviewer conversation, receives prior visible context and invalidates the old acceptance');
+  assert.equal(await git.command(projectPath, ['status', '--porcelain=v1', '-z']), beforeStatus); assert.deepEqual(await readFile(path.join(projectPath, '.git/index')), beforeIndex);
+  assert.equal((await git.command(projectPath, ['rev-list', '--count', 'HEAD'])).trim(), '1');
+  for (const file of sentinels) assert.equal(await readFile(file, 'utf8'), 'synthetic preserved data');
+  checks.push('original working tree, original index, commit history, native histories and unrelated project sentinels remain unchanged');
+  await request('stop'); await request('start'); assert.equal((await request('parallel', { action: 'list', id })).run.state, 'completed');
+  assert.equal((await readFile(capture, 'utf8')).trim().split('\n').length, 6);
+  const restored = (await request('parallel', { action: 'list', id })).run; assert.equal(restored.acceptance.tree, freshAudit.review.tree); assert.equal(restored.reviewHistory.at(-1).turnId, final.reviewer.turnId);
+  assert.deepEqual(await request('parallel', deliveryRequest), delivery);
+  const history = await request('parallel', { action: 'deliveries', id }); assert.equal(history.entries.length, 2); assert.ok(history.entries.every((entry) => !entry.error));
+  assert.deepEqual(await request('parallel', { action: 'delivery', id, deliveryId: firstDelivery.deliveryId }), firstDelivery);
+  checks.push('restart lists persisted current and historical deliveries and verifies old snapshots independently of the current candidate without another prompt');
+  await writeFile(path.join(firstDelivery.folder, 'report.md'), 'synthetic corruption');
+  await assert.rejects(request('parallel', { action: 'delivery', id, deliveryId: firstDelivery.deliveryId }), /校验失败/);
+  assert.deepEqual(await request('parallel', { action: 'delivery', id, deliveryId: delivery.deliveryId }), delivery);
+  assert.equal(await readFile(path.join(firstDelivery.folder, 'report.md'), 'utf8'), 'synthetic corruption');
+  assert.equal((await readFile(capture, 'utf8')).trim().split('\n').length, 6);
+  checks.push('a corrupt historical delivery stays unchanged and cannot block another verified receipt or trigger ACP execution');
+  checks.push('restart restores finished parallel work, revision provenance and accepted tree without another ACP prompt');
+  await request('stop'); const state = path.join(desktop, 'runtime/state/parallel'); await mkdir(state, { recursive: true });
+  await writeFile(path.join(state, 'report.json'), JSON.stringify({ ok: true, fixture, liveModelCalls: false, checks }, null, 2)); console.log(JSON.stringify({ ok: true, checks }));
+} finally { await writeFile(gate, 'release').catch(() => {}); child.stdin.end(); await exited; }

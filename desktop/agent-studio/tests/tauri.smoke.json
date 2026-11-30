@@ -1,0 +1,24 @@
+{
+  "identifier": "local.agentstudio.desktop.smoke",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "additionalBrowserArgs": "--remote-debugging-port=18889 --remote-debugging-address=127.0.0.1",
+        "title": "Agent Studio smoke test",
+        "width": 1440,
+        "height": 960,
+        "minWidth": 940,
+        "minHeight": 680,
+        "decorations": false,
+        "shadow": true,
+        "resizable": true,
+        "center": true,
+        "visible": false,
+        "backgroundColor": "#fdfcfc"
+      }
+    ]
+  },
+  "bundle": { "active": false },
+  "plugins": { "updater": { "dangerousInsecureTransportProtocol": true } }
+}

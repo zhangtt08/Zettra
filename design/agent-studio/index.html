@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#fcfbfb" />
+    <title>Agent Studio · Lody</title>
+    <link rel="stylesheet" href="./studio.css" />
+    <script type="module" src="./studio.js"></script>
+  </head>
+  <body>
+    <div class="studio">
+      <aside class="sidebar" aria-label="主导航">
+        <a href="#" class="brand" aria-label="Agent Studio 首页"
+          ><span class="brand-mark">✣</span><span>Agent Studio</span></a
+        >
+        <nav class="navigation">
+          <button class="nav-item active" data-nav="chat" data-icon="compose">
+            <span>新对话</span><kbd>Ctrl N</kbd>
+          </button>
+          <button class="nav-item" data-nav="schedules" data-icon="clock">
+            <span>定时任务</span>
+          </button>
+          <button class="nav-item" data-nav="search" data-icon="search">
+            <span>搜索</span><kbd>Ctrl K</kbd>
+          </button>
+        </nav>
+        <div class="project-nav">
+          <div class="section-label">
+            <span>我的项目</span
+            ><button
+              class="icon-button"
+              data-action="new-project"
+              aria-label="新建项目"
+              data-icon="plus"
+            ></button>
+          </div>
+          <div id="sidebar-projects"></div>
+          <button class="manage-projects" data-nav="projects" data-icon="grid">
+            <span>管理项目</span>
+          </button>
+        </div>
+        <div class="sidebar-bottom">
+          <button class="workspace-button" data-action="workspace">
+            <span class="workspace-orb"></span
+            ><span>Lody<span class="workspace-caption">个人工作空间</span></span
+            ><span class="tiny-chevron" data-icon="chevron"></span>
+          </button>
+          <button
+            class="icon-button settings-button"
+            data-action="settings"
+            aria-label="设置"
+            data-icon="settings"
+          ></button>
+        </div>
+      </aside>
+
+      <main class="main-pane">
+        <header class="topbar">
+          <button
+            class="icon-button mobile-menu"
+            aria-label="展开导航"
+            data-action="menu"
+            data-icon="panel"
+          ></button>
+          <div id="breadcrumb">工作空间 <span>/</span> 新对话</div>
+          <button class="preview-badge" data-action="preview-info">
+            <span></span>界面预览
+          </button>
+        </header>
+        <section id="home-view" class="home-view">
+          <div class="welcome">
+            <div class="aurora" aria-hidden="true">
+              <i></i><i></i><i></i><i></i><b></b>
+            </div>
+            <p class="eyebrow">让想法，接着发生</p>
+            <h1>今天想做点什么？</h1>
+            <button class="activity-link" data-action="activity">
+              从一个想法开始 <span data-icon="chevron-down"></span>
+            </button>
+          </div>
+          <div class="suggestions">
+            <button
+              class="suggestion"
+              data-prompt="帮我创作一篇产品发布文案，先一起梳理受众和核心卖点。"
+            >
+              <span class="suggestion-art peach" data-icon="sparkles"></span
+              ><strong>生成内容</strong
+              ><span>让 Agent 帮你<br />把灵感变成作品</span
+              ><span class="card-arrow" data-icon="arrow-up-right"></span>
+            </button>
+            <button
+              class="suggestion"
+              data-prompt="帮我优化提示词，让目标更明确、输出更稳定。"
+            >
+              <span class="suggestion-art lilac" data-icon="pencil"></span
+              ><strong>优化提示词</strong
+              ><span>打磨你的表达<br />获得更理想的结果</span
+              ><span class="card-arrow" data-icon="arrow-up-right"></span>
+            </button>
+            <button class="suggestion" data-action="explore-agents">
+              <span class="suggestion-art violet" data-icon="agents"></span
+              ><strong>探索 Agent</strong
+              ><span>选择合适的伙伴<br />一起处理复杂任务</span
+              ><span class="card-arrow" data-icon="arrow-up-right"></span>
+            </button>
+          </div>
+        </section>
+        <section id="conversation-view" class="conversation-view" hidden>
+          <div class="conversation-heading">
+            <div>
+              <p class="eyebrow">持续的对话 · 连贯的想法</p>
+              <h1 id="conversation-title"></h1>
+            </div>
+            <button
+              class="icon-button"
+              data-action="context"
+              aria-label="查看对话上下文"
+              data-icon="layers"
+            ></button>
+          </div>
+          <div id="messages" class="messages" aria-live="polite"></div>
+        </section>
+        <section id="projects-view" class="content-view" hidden></section>
+        <section id="schedules-view" class="content-view" hidden></section>
+        <div id="composer-area" class="composer-area">
+          <div id="selection-status" class="selection-status" hidden></div>
+          <form class="composer" id="composer-form">
+            <label class="sr-only" for="prompt">发送给 Agent 的消息</label>
+            <textarea
+              id="prompt"
+              rows="2"
+              placeholder="输入你的问题，或发送指令给 Agent…"
+            ></textarea>
+            <div id="attachments" class="attachments"></div>
+            <div class="composer-toolbar">
+              <div class="composer-pickers">
+                <button
+                  type="button"
+                  class="picker"
+                  data-picker="project"
+                  aria-haspopup="dialog"
+                  data-icon="folder"
+                >
+                  <span id="project-label">选择项目</span
+                  ><span class="picker-chevron" data-icon="chevron-down"></span>
+                </button>
+                <button
+                  type="button"
+                  class="picker"
+                  data-picker="agent"
+                  aria-haspopup="dialog"
+                  data-icon="user"
+                >
+                  <span id="agent-label">选择 Agent</span
+                  ><span class="picker-chevron" data-icon="chevron-down"></span>
+                </button>
+                <button
+                  type="button"
+                  class="picker"
+                  data-picker="model"
+                  aria-haspopup="dialog"
+                  data-icon="cube"
+                >
+                  <span id="model-label">选择模型</span
+                  ><span class="picker-chevron" data-icon="chevron-down"></span>
+                </button>
+              </div>
+              <div class="composer-actions">
+                <button
+                  type="button"
+                  class="icon-button attachment-button"
+                  data-action="attach"
+                  aria-label="添加附件"
+                  data-icon="paperclip"
+                ></button
+                ><button
+                  type="button"
+                  class="icon-button"
+                  data-action="preferences"
+                  aria-label="对话偏好"
+                  data-icon="sliders"
+                ></button
+                ><button
+                  type="submit"
+                  class="send-button"
+                  aria-label="发送消息"
+                  data-icon="arrow-up"
+                ></button>
+              </div>
+            </div>
+          </form>
+          <div class="composer-caption">
+            <span data-icon="shield"></span><span>一个对话，延续每一次灵感</span
+            ><span class="keyboard-hint">Enter 发送 · Shift Enter 换行</span>
+          </div>
+        </div>
+      </main>
+
+      <aside class="recent-pane" aria-label="最近任务">
+        <div class="recent-heading">
+          <h2>最近任务</h2>
+          <button
+            class="icon-button"
+            data-nav="projects"
+            aria-label="打开项目管理"
+            data-icon="folder"
+          ></button>
+        </div>
+        <label class="search-box"
+          ><span data-icon="search"></span
+          ><input
+            id="recent-search"
+            placeholder="搜索历史任务…"
+            aria-label="搜索历史任务"
+          /><kbd>/</kbd></label
+        >
+        <div class="recent-tabs">
+          <button class="selected" data-filter="all">全部</button
+          ><button data-filter="pinned">已收藏</button
+          ><span id="recent-count"></span>
+        </div>
+        <div id="recent-list" class="recent-list"></div>
+        <div class="continuity-card">
+          <span class="continuity-icon" data-icon="layers"></span>
+          <div>
+            <strong>想法始终在一起</strong>
+            <p>为 Agent 与模型切换<br />留好每一段上下文。</p>
+          </div>
+        </div>
+        <div class="recent-footer">
+          <span class="small-dot"></span>保存在此浏览器<span
+            >UI Preview 01</span
+          >
+        </div>
+      </aside>
+    </div>
+    <div id="popover" class="popover" hidden></div>
+    <dialog id="dialog"><div id="dialog-content"></div></dialog>
+    <div id="toast" class="toast" role="status" hidden></div>
+    <input id="file-input" type="file" multiple hidden />
+  </body>
+</html>

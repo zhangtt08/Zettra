@@ -1,0 +1,1579 @@
+import { LoroDoc, LoroMap } from 'loro-crdt';
+import { createHistoryWriter } from '@lody/shared';
+import { createLoroSessionData } from '@lody/shared/session-data';
+import path from 'path';
+import os from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  AGENT_ROLE_VERSION,
+  SESSION_FILE_MAX_COUNT,
+  getStaticBuiltinAcpCapabilities,
+  getSessionRoomId,
+  workspaceFlockKeys,
+  type AgentConfigId,
+  type AcpCapabilityCacheEntry,
+  type AgentRole,
+  type AgentRoleId,
+  type MachineId,
+  type SessionId,
+  type SessionTurnInputConfig,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  LocalDaemonAvailabilityError,
+  WORKSPACE_SYNC_UNAVAILABLE_MESSAGE,
+  WorkspaceSyncUnavailableError,
+} from '@/lib/command-runtime';
+import type { LoroDocumentManager } from '@/lib/loro/doc';
+import {
+  getLodyOperationStorePath,
+  LodyOperationStore,
+  LodyOperationStoreError,
+} from '@/orchestration/operation-store';
+import {
+  applyAgentRunConfigSelection,
+  resolveEffectiveSessionCreateDispatchConfig,
+  validateTurnConfigOptionValues,
+  validateTurnModeAndModel,
+} from '@/commands/session';
+
+import {
+  __lodyMcpServerInternals,
+  buildLodyMcpServer,
+  runWithMcpSessionContext,
+} from './lody-mcp-server';
+
+const {
+  FeedbackToolInputSchema,
+  FileUploadToolInputSchema,
+  SessionCreateOptionsToolInputSchema,
+  SessionCreateToolInputSchema,
+  SessionCreateManyToolInputSchema,
+  SessionChatToolInputSchema,
+  SessionChatManyToolInputSchema,
+  SessionCancelToolInputSchema,
+  SessionHistoryToolInputSchema,
+  SessionListToolInputSchema,
+  SessionRenameToolInputSchema,
+  SessionRenameManyToolInputSchema,
+  SessionStatusManyToolInputSchema,
+  mcpErrorResult,
+  assertDifferentMcpSession,
+  assertBatchSize,
+  resolveSessionRenameItems,
+  applySessionRenameItems,
+  persistSessionRenameItems,
+  buildWaitErrorResponse,
+  buildMcpCreateOptions,
+  bindMcpCreateContext,
+  buildMcpTurnDispatchConfig,
+  composeAgentRolePrompt,
+  loadWorkspaceAgentRoleCatalog,
+  resolveMcpSessionCreate,
+  buildResolvedMcpCreateCanonicalCommand,
+  summarizeAgentConfig,
+  getSessionContext,
+  resolveOperationStorePathForContext,
+  resolveUploadPath,
+  buildInvocationIdentity,
+  summarizeProjectRefForMcp,
+  resolveSessionExecutionSnapshot,
+  makeMachineLivenessLookupForMcp,
+  truncateUtf8HeadTail,
+} = __lodyMcpServerInternals;
+
+const createMcpContext = (): ReturnType<typeof getSessionContext> => ({
+  machineId: 'machine-id',
+  workspaceId: 'workspace-id',
+  sessionId: 'current-session-id',
+  localControlSocketPath: '/tmp/lody-control.sock',
+  workdir: '/tmp/workspace',
+});
+
+const agentRole = (overrides: Partial<AgentRole> = {}): AgentRole => ({
+  v: AGENT_ROLE_VERSION,
+  id: 'reviewer' as AgentRoleId,
+  ownerUserId: 'user-1',
+  visibility: 'private',
+  name: 'Reviewer',
+  machineId: 'remote-machine' as MachineId,
+  agentConfigId: 'claude-opus' as AgentConfigId,
+  runConfig: {},
+  revision: 7,
+  createdAt: 1,
+  updatedAt: 1,
+  ...overrides,
+});
+
+const createCapability = (agentType: 'codex' | 'grok' | 'claude'): AcpCapabilityCacheEntry => {
+  const capability = getStaticBuiltinAcpCapabilities('builtin', agentType);
+  if (!capability) throw new Error('Missing synthetic capability fixture');
+  return { ...capability, cliType: 'builtin', agentType, fetchedAt: 1 };
+};
+
+const resolveCreateConfig = (
+  input: Parameters<typeof buildMcpTurnDispatchConfig>[0],
+  capability: AcpCapabilityCacheEntry
+) => {
+  const requested = applyAgentRunConfigSelection(buildMcpTurnDispatchConfig(input), capability);
+  validateTurnModeAndModel(requested.config, capability);
+  validateTurnConfigOptionValues(
+    requested.config.configOptionValues,
+    capability,
+    requested.validatedConfigIds
+  );
+  return requested.config;
+};
+
+describe('shared Operation store path', () => {
+  // Regression: the daemon-hosted HTTP MCP transport carries its session
+  // context in AsyncLocalStorage and its process has no LODY_MCP_MACHINE_ID,
+  // so an env-derived store path silently falls back to the 'local' store that
+  // no daemon coordinator reconciles — accepted Operations never finish and
+  // the requester Session never receives its completion turn.
+  it('resolves the coordinator-visible store from the context machineId without env', () => {
+    const savedEnv = {
+      LODY_MCP_MACHINE_ID: process.env.LODY_MCP_MACHINE_ID,
+      LODY_PREVIEW_MCP_MACHINE_ID: process.env.LODY_PREVIEW_MCP_MACHINE_ID,
+    };
+    delete process.env.LODY_MCP_MACHINE_ID;
+    delete process.env.LODY_PREVIEW_MCP_MACHINE_ID;
+    try {
+      const context = { ...createMcpContext(), machineId: 'http-host-machine-id' };
+      const storePath = runWithMcpSessionContext(context, () =>
+        resolveOperationStorePathForContext()
+      );
+      // Same path the daemon coordinator opens for this machine id...
+      expect(storePath).toBe(getLodyOperationStorePath(context.machineId));
+      // ...and NOT the legacy 'local'-keyed store nobody reconciles.
+      expect(storePath).not.toBe(getLodyOperationStorePath('local'));
+    } finally {
+      for (const [name, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+});
+
+const listPublishedToolNames = async (): Promise<string[]> => {
+  const server = buildLodyMcpServer();
+  const client = new Client({ name: 'mcp-catalog-test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    return (await client.listTools()).tools.map((tool) => tool.name);
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+};
+
+describe('Lody MCP tool catalog', () => {
+  it('publishes bounded catalog retry guidance on every create/chat tool', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'retry-guidance-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      for (const name of [
+        'session_create',
+        'session_create_many',
+        'session_chat',
+        'session_chat_many',
+      ]) {
+        const description = tools.find((tool) => tool.name === name)?.description;
+        expect(description).toContain('wait at least 5 seconds between attempts');
+        expect(description).toContain('at most 3 total attempts (the initial call plus 2 retries)');
+        expect(description).toContain('reuse the identical request and operationId');
+        expect(description).toContain('do not create a new operationId to retry');
+        expect(description).toContain('let the daemon recover it and await automatic completion');
+      }
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it('publishes session tools and never advertises a Task family', async () => {
+    const names = await listPublishedToolNames();
+    expect(names).toContain('feedback');
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'session_rename',
+        'session_rename_many',
+        'ios_simulator_preview',
+      ])
+    );
+    expect(names.filter((name) => name.startsWith('lody_task_'))).toEqual([]);
+    expect(names).not.toContain('lody_review_submit');
+  });
+
+  it('always advertises only the bounded Schedule family', async () => {
+    const names = await listPublishedToolNames();
+    expect(names.filter((name) => name.startsWith('schedule_')).sort()).toEqual([
+      'schedule_get',
+      'schedule_list',
+      'schedule_pause',
+      'schedule_propose',
+    ]);
+  });
+});
+
+describe('feedback input schema', () => {
+  it('accepts only concise feedback text', () => {
+    expect(
+      FeedbackToolInputSchema.safeParse({ feedback: 'Status errors need more context.' }).success
+    ).toBe(true);
+    expect(FeedbackToolInputSchema.safeParse({ feedback: '   ' }).success).toBe(false);
+    expect(FeedbackToolInputSchema.safeParse({ feedback: 'x'.repeat(4_001) }).success).toBe(false);
+    expect(
+      FeedbackToolInputSchema.safeParse({ feedback: 'valid', systemInfo: { cwd: '/private' } })
+        .success
+    ).toBe(false);
+  });
+});
+
+describe('upload_files input schema', () => {
+  it('accepts 1..N file paths', () => {
+    expect(FileUploadToolInputSchema.safeParse({ paths: ['a.log'] }).success).toBe(true);
+    const max = Array.from({ length: SESSION_FILE_MAX_COUNT }, (_, index) => `f${index}.bin`);
+    expect(FileUploadToolInputSchema.safeParse({ paths: max }).success).toBe(true);
+  });
+
+  it('rejects empty, oversized, blank, and unknown inputs', () => {
+    expect(FileUploadToolInputSchema.safeParse({ paths: [] }).success).toBe(false);
+    const tooMany = Array.from(
+      { length: SESSION_FILE_MAX_COUNT + 1 },
+      (_, index) => `f${index}.bin`
+    );
+    expect(FileUploadToolInputSchema.safeParse({ paths: tooMany }).success).toBe(false);
+    expect(FileUploadToolInputSchema.safeParse({ paths: ['  '] }).success).toBe(false);
+    expect(FileUploadToolInputSchema.safeParse({ paths: ['a'], extra: 1 }).success).toBe(false);
+  });
+});
+
+describe('resolveUploadPath', () => {
+  it('keeps absolute paths and resolves relative ones against the workdir', () => {
+    const workdir = '/tmp/workspace';
+    expect(resolveUploadPath('/abs/x.txt', workdir)).toBe('/abs/x.txt');
+    // path.resolve semantics (workdir made absolute against the cwd on Windows),
+    // asserted platform-neutrally instead of assuming POSIX join output.
+    expect(resolveUploadPath('sub/x.txt', workdir)).toBe(path.resolve(workdir, 'sub/x.txt'));
+  });
+});
+
+describe('session MCP input schemas', () => {
+  it('preserves retryable daemon overload errors at the MCP boundary', () => {
+    const result = mcpErrorResult(
+      new LocalDaemonAvailabilityError({
+        code: 'DAEMON_BUSY',
+        message: 'daemon busy',
+        retryable: true,
+      })
+    );
+    const content = result.content[0];
+    if (!content || content.type !== 'text') throw new Error('expected text result');
+    expect(JSON.parse(content.text)).toEqual({
+      ok: false,
+      error: { code: 'DAEMON_BUSY', message: 'daemon busy', retryable: true },
+    });
+    expect(result.isError).toBe(true);
+  });
+
+  it('reports workspace sync failures as retryable at the MCP boundary', () => {
+    const result = mcpErrorResult(
+      new WorkspaceSyncUnavailableError({
+        message: 'sync failed; use --offline',
+        cause: new Error('transport unavailable'),
+      })
+    );
+    const content = result.content[0];
+    if (!content || content.type !== 'text') throw new Error('expected text result');
+    expect(JSON.parse(content.text)).toEqual({
+      ok: false,
+      error: {
+        code: 'SYNC_UNAVAILABLE',
+        message: WORKSPACE_SYNC_UNAVAILABLE_MESSAGE,
+        retryable: true,
+      },
+    });
+    expect(result.isError).toBe(true);
+  });
+
+  it('keeps unknown MCP failures nonretryable', () => {
+    const result = mcpErrorResult(new Error('unexpected failure'));
+    const content = result.content[0];
+    if (!content || content.type !== 'text') throw new Error('expected text result');
+    expect(JSON.parse(content.text)).toEqual({
+      ok: false,
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'unexpected failure',
+        retryable: false,
+      },
+    });
+    expect(result.isError).toBe(true);
+  });
+
+  it('derives delegated identity from the exact driving Turn', () => {
+    expect(
+      buildInvocationIdentity({ id: 'source-turn', userId: 'collaborator-b', inputConfig: {} })
+    ).toEqual({ userId: 'collaborator-b', sourceTurnId: 'source-turn' });
+    expect(() =>
+      buildInvocationIdentity({ id: 'legacy-turn', userId: ' ', inputConfig: {} })
+    ).toThrow('has no authenticated human identity');
+  });
+
+  it('uses stable ids and rejects legacy selector names', () => {
+    expect(SessionCreateOptionsToolInputSchema.safeParse({ machineId: 'machine-id' }).success).toBe(
+      true
+    );
+    expect(
+      SessionCreateOptionsToolInputSchema.safeParse({
+        agentConfigQuery: 'codex',
+        localProjectQuery: 'lody',
+        repoQuery: 'loro-dev',
+      }).success
+    ).toBe(true);
+    expect(SessionCreateOptionsToolInputSchema.safeParse({ machine: 'local' }).success).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        prompt: 'review this',
+        machineId: 'machine-id',
+        agentConfigId: 'agent-config-id',
+        workContext: {
+          kind: 'local',
+          projectId: 'project-id',
+          branch: 'feature/session-orchestration',
+          worktree: true,
+        },
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        prompt: 'review this',
+        requestId: 'request-1',
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        prompt: 'review this',
+        workContext: { kind: 'local', project: 'project-id' },
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        prompt: 'review this',
+        workContext: { repo: 'loro-dev/lody' },
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        prompt: 'review this',
+        workContext: { kind: 'github', repo: 'loro-dev/lody', worktree: true },
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        prompt: 'review this',
+        parentSessionId: 'other-session',
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        prompt: 'review this',
+        useCurrentSessionAsParent: true,
+        workContext: { kind: 'chat' },
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        resume: true,
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        resume: true,
+        prompt: 'must not be resent',
+      }).success
+    ).toBe(false);
+  });
+
+  it('publishes session create work contexts and child workspace sharing over MCP', async () => {
+    const server = new McpServer({ name: 'schema-test-server', version: '1.0.0' });
+    server.registerTool(
+      'session_create',
+      { inputSchema: SessionCreateToolInputSchema },
+      async () => ({ content: [] })
+    );
+    server.registerTool(
+      'session_create_many',
+      { inputSchema: SessionCreateManyToolInputSchema },
+      async () => ({ content: [] })
+    );
+    const client = new Client({ name: 'schema-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const result = await client.listTools();
+      const createTool = result.tools.find((tool) => tool.name === 'session_create');
+      const createManyTool = result.tools.find((tool) => tool.name === 'session_create_many');
+
+      const workContextSchema = {
+        oneOf: expect.arrayContaining([
+          expect.objectContaining({
+            type: 'object',
+            properties: expect.objectContaining({ kind: { const: 'chat', type: 'string' } }),
+          }),
+          expect.objectContaining({
+            type: 'object',
+            properties: expect.objectContaining({
+              kind: { const: 'github', type: 'string' },
+              repo: expect.objectContaining({ type: 'string' }),
+            }),
+          }),
+          expect.objectContaining({
+            type: 'object',
+            properties: expect.objectContaining({
+              kind: { const: 'local', type: 'string' },
+              projectId: expect.objectContaining({ type: 'string' }),
+            }),
+          }),
+        ]),
+      };
+
+      expect(createTool?.inputSchema).toMatchObject({
+        type: 'object',
+        properties: {
+          useCurrentSessionAsParent: {
+            description:
+              'Create a child of the current Session that reuses the exact same workspace directory; cannot be combined with workContext.',
+          },
+          workContext: workContextSchema,
+        },
+      });
+      expect(createManyTool?.inputSchema).toMatchObject({
+        type: 'object',
+        properties: {
+          defaults: {
+            type: 'object',
+            properties: {
+              useCurrentSessionAsParent: {
+                description:
+                  'Create a child of the current Session that reuses the exact same workspace directory; cannot be combined with workContext.',
+              },
+              workContext: workContextSchema,
+            },
+          },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                useCurrentSessionAsParent: {
+                  description:
+                    'Create a child of the current Session that reuses the exact same workspace directory; cannot be combined with workContext.',
+                },
+                workContext: workContextSchema,
+              },
+            },
+          },
+        },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('maps stable ids and current-parent semantics into the shared CLI core', () => {
+    const options = buildMcpCreateOptions(
+      {
+        operationId: 'review-1',
+        prompt: 'review this',
+        machineId: 'machine-id',
+        agentConfigId: 'agent-config-id',
+        useCurrentSessionAsParent: true,
+      },
+      createMcpContext()
+    );
+    bindMcpCreateContext(
+      options,
+      {
+        userId: 'collaborator-b',
+        sourceTurnId: 'source-turn',
+      },
+      { machineId: 'machine-id' }
+    );
+
+    expect(options).toMatchObject({
+      workspace: 'workspace-id',
+      currentSessionId: 'current-session-id',
+      machine: 'machine-id',
+      agentConfig: 'agent-config-id',
+      useCurrentSessionAsParent: true,
+      delegatedRequester: { userId: 'collaborator-b' },
+      defaultMachineId: 'machine-id',
+    });
+  });
+
+  it('accepts semantic controls and explicit ACP selectors on single and batch creates', () => {
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        prompt: 'review this',
+        modelId: 'gpt-5.6-sol',
+        reasoningEffort: 'high',
+        fastMode: true,
+        planMode: false,
+        modeId: 'read-only',
+        configOptionValues: { permission_mode: 'ask' },
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        prompt: 'review this',
+        configOptionValues: { reasoning_effort: 'high' },
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'review-1',
+        prompt: 'review this',
+        fastMode: 'on',
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'review-batch-1',
+        defaults: {
+          reasoningEffort: 'high',
+          modeId: 'default',
+          configOptionValues: { permission_mode: 'ask' },
+        },
+        items: [
+          {
+            prompt: 'review this',
+            planMode: true,
+            modeId: 'plan',
+            configOptionValues: { permission_mode: 'always-approve' },
+          },
+        ],
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'review-batch-2',
+        items: [
+          {
+            prompt: 'review this',
+            useCurrentSessionAsParent: true,
+            workContext: { kind: 'chat' },
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'review-batch-default-parent',
+        defaults: { useCurrentSessionAsParent: true },
+        items: [{ prompt: 'review this', workContext: { kind: 'chat' } }],
+      }).success
+    ).toBe(false);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'review-batch-override-parent',
+        defaults: { useCurrentSessionAsParent: true },
+        items: [
+          {
+            prompt: 'review this',
+            useCurrentSessionAsParent: false,
+            workContext: { kind: 'chat' },
+          },
+        ],
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'review-batch-default-context',
+        defaults: { workContext: { kind: 'chat' } },
+        items: [{ prompt: 'review this', useCurrentSessionAsParent: true }],
+      }).success
+    ).toBe(false);
+  });
+
+  it('accepts Agent Role creates even when callers include Role-owned overrides', () => {
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'role-review-1',
+        prompt: 'review this',
+        agentRoleId: 'reviewer',
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'role-review-1',
+        prompt: 'review this',
+        agentRoleId: 'reviewer',
+        modelId: 'opus',
+      }).success
+    ).toBe(true);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'role-review-many-1',
+        defaults: { agentRoleId: 'reviewer' },
+        items: [{ prompt: 'one' }, { prompt: 'two', reasoningEffort: 'high' }],
+      }).success
+    ).toBe(true);
+  });
+
+  it('resolves an Agent Role directly from the workspace catalog', () => {
+    const role = agentRole({
+      runConfig: {
+        modeId: 'default',
+        modelId: 'opus',
+        configOptionValues: { reasoning_effort: 'medium' },
+      },
+      promptPrefix: 'Act as a careful reviewer.',
+    });
+    const frozenInputConfig = {} as SessionTurnInputConfig;
+    const resolved = resolveMcpSessionCreate(
+      {
+        operationId: 'role-review-1',
+        prompt: 'Review the current diff.',
+        agentRoleId: 'reviewer',
+        machineId: 'manual-machine',
+        agentConfigId: 'manual-agent',
+        modelId: 'manual-model',
+        reasoningEffort: 'high',
+        modeId: 'unadvertised-manual-mode',
+        configOptionValues: { unknown: 'unadvertised' },
+        useCurrentSessionAsParent: false,
+      },
+      { chainDepth: 0, frozenInputConfig },
+      {
+        machineId: 'current-machine',
+        project: { kind: 'github', repoFullName: 'loro-dev/lody-oss', branch: 'feature/roles' },
+      },
+      role
+    );
+
+    expect(role.revision).toBe(7);
+    expect(resolved.prompt).toBe('Review the current diff.');
+    expect(resolved.input).toMatchObject({
+      machineId: 'remote-machine',
+      agentConfigId: 'claude-opus',
+      useCurrentSessionAsParent: false,
+      workContext: {
+        kind: 'github',
+        repo: 'loro-dev/lody-oss',
+        branch: 'feature/roles',
+      },
+    });
+    expect(resolved.input).not.toHaveProperty('modelId');
+    expect(resolved.input).not.toHaveProperty('reasoningEffort');
+    expect(resolved.input).not.toHaveProperty('modeId');
+    expect(resolved.input).not.toHaveProperty('configOptionValues');
+    expect(resolved.dispatchConfig).toEqual({
+      modeId: 'default',
+      modelId: 'opus',
+      configOptionValues: { reasoning_effort: 'medium' },
+      inheritSessionDefaults: false,
+    });
+    expect(buildResolvedMcpCreateCanonicalCommand(resolved)).toMatchObject({
+      // Recovery replays the canonical command, so the frozen prefix travels
+      // beside the authored prompt instead of inside it.
+      prompt: 'Review the current diff.',
+      agentRolePromptPrefix: 'Act as a careful reviewer.',
+      agentRoleId: 'reviewer',
+      agentRoleRevision: 7,
+      machineId: 'remote-machine',
+      agentConfigId: 'claude-opus',
+    });
+    const withoutOverrides = resolveMcpSessionCreate(
+      {
+        operationId: 'role-review-1',
+        prompt: 'Review the current diff.',
+        agentRoleId: 'reviewer',
+        useCurrentSessionAsParent: false,
+      },
+      { chainDepth: 0, frozenInputConfig },
+      {
+        machineId: 'current-machine',
+        project: { kind: 'github', repoFullName: 'loro-dev/lody-oss', branch: 'feature/roles' },
+      },
+      role
+    );
+    expect(buildResolvedMcpCreateCanonicalCommand(resolved)).toEqual(
+      buildResolvedMcpCreateCanonicalCommand(withoutOverrides)
+    );
+  });
+
+  it('loads Role rows from the workspace catalog without a Turn authorization record', async () => {
+    const role = agentRole();
+    const syncFlockDocOrThrow = vi.fn(async () => undefined);
+    const openFlockDoc = vi.fn(async () => ({
+      flock: {
+        scan: ({ prefix }: { prefix?: readonly unknown[] } = {}) =>
+          prefix?.[0] === 'agentRole'
+            ? [{ key: workspaceFlockKeys.agentRole(role.id), value: role }]
+            : [],
+      },
+    }));
+    const manager = {
+      syncFlockDocOrThrow,
+      repo: { openFlockDoc },
+    } as unknown as LoroDocumentManager;
+
+    const catalog = await loadWorkspaceAgentRoleCatalog(manager, 'workspace-id' as WorkspaceId);
+
+    expect(catalog.get(role.id)).toEqual(role);
+    expect(syncFlockDocOrThrow).toHaveBeenCalledWith('workspace-id:wf:workspace', {
+      timeoutMs: 10_000,
+      reason: 'agent-role-catalog-read',
+    });
+  });
+
+  it('runs a Role on its own Machine from a chat Session on another Machine', () => {
+    const resolved = resolveMcpSessionCreate(
+      { operationId: 'role-remote-1', prompt: 'Pair on this.', agentRoleId: 'reviewer' },
+      { chainDepth: 0, frozenInputConfig: {} as SessionTurnInputConfig },
+      { machineId: 'current-machine', project: undefined },
+      agentRole()
+    );
+
+    expect(resolved.input).toMatchObject({
+      machineId: 'remote-machine',
+      agentConfigId: 'claude-opus',
+    });
+    expect(resolved.input).not.toHaveProperty('useCurrentSessionAsParent');
+    expect(resolved.input).not.toHaveProperty('workContext');
+    expect(resolved.role?.id).toBe('reviewer');
+  });
+
+  it('defaults a same-Machine Local Project Role to a child Session and a remote one to its own Machine', () => {
+    const frozenInputConfig = {} as SessionTurnInputConfig;
+    const role = agentRole({
+      id: 'implementer' as AgentRoleId,
+      name: 'Implementer',
+      machineId: 'local-machine' as MachineId,
+      agentConfigId: 'codex' as AgentConfigId,
+      revision: 1,
+    });
+    const input = {
+      operationId: 'role-implement-1',
+      prompt: 'Implement this.',
+      agentRoleId: 'implementer',
+    } as const;
+    expect(
+      resolveMcpSessionCreate(
+        input,
+        { chainDepth: 0, frozenInputConfig },
+        {
+          machineId: 'local-machine',
+          project: { kind: 'local', localProjectId: 'project-id', useWorktree: true },
+        },
+        role
+      ).input.useCurrentSessionAsParent
+    ).toBe(true);
+    // The Local Project's filesystem is not on the Role's Machine, so the
+    // Role cannot be its child; it starts independently where it is bound.
+    const remote = resolveMcpSessionCreate(
+      input,
+      { chainDepth: 0, frozenInputConfig },
+      {
+        machineId: 'different-machine',
+        project: { kind: 'local', localProjectId: 'project-id', useWorktree: true },
+      },
+      role
+    ).input;
+    expect(remote).toMatchObject({ machineId: 'local-machine', agentConfigId: 'codex' });
+    expect(remote).not.toHaveProperty('useCurrentSessionAsParent');
+    expect(remote).not.toHaveProperty('workContext');
+    expect(composeAgentRolePrompt('  ', 'Implement this.')).toBe('Implement this.');
+  });
+
+  it('requires only that the Role id exists in the workspace catalog', () => {
+    expect(() =>
+      resolveMcpSessionCreate(
+        {
+          operationId: 'missing-role',
+          prompt: 'Review this.',
+          agentRoleId: 'reviewer',
+        },
+        { chainDepth: 0, frozenInputConfig: {} },
+        { machineId: 'current-machine', project: undefined },
+        undefined
+      )
+    ).toThrow(/does not exist in the workspace catalog/);
+  });
+
+  it('keeps explicit permission options alongside semantic model, reasoning, Fast and independent Plan', () => {
+    const config = resolveCreateConfig(
+      {
+        modeId: 'default',
+        modelId: 'grok-4.6',
+        reasoningEffort: 'high',
+        planMode: true,
+        configOptionValues: { permission_mode: 'ask' },
+      },
+      createCapability('grok')
+    );
+    expect(config).toEqual({
+      modeId: 'default',
+      modelId: 'grok-4.6',
+      configOptionValues: { permission_mode: 'ask', reasoning_effort: 'high', plan_mode: true },
+    });
+    expect(
+      resolveCreateConfig(
+        { modeId: 'read-only', reasoningEffort: 'high', fastMode: false, planMode: true },
+        createCapability('codex')
+      )
+    ).toMatchObject({
+      modeId: 'read-only',
+      configOptionValues: { reasoning_effort: 'high', 'fast-mode': false, plan_mode: true },
+    });
+  });
+
+  it('retains semantic precedence over raw controls and accepts uncategorized permission options', () => {
+    const capability = createCapability('grok');
+    capability.configOptions = capability.configOptions?.map((option) => {
+      if (option.id !== 'permission_mode') return option;
+      const { category: _category, ...uncategorized } = option;
+      return uncategorized;
+    });
+    expect(
+      resolveCreateConfig(
+        {
+          modelId: 'grok-4.6',
+          reasoningEffort: 'high',
+          planMode: true,
+          configOptionValues: {
+            permission_mode: 'always-approve',
+            reasoning_effort: 'low',
+            plan_mode: false,
+          },
+        },
+        capability
+      )
+    ).toEqual({
+      modelId: 'grok-4.6',
+      configOptionValues: {
+        permission_mode: 'always-approve',
+        reasoning_effort: 'high',
+        plan_mode: true,
+      },
+    });
+  });
+
+  it('preserves omitted create defaults but lets raw selectors replace inherited scalar selectors', async () => {
+    const capability = createCapability('codex');
+    const manager = {
+      repo: {
+        openFlockDoc: async () => ({
+          flock: { scan: () => [{ key: ['acpCapability', 'agent-1'], value: capability }] },
+        }),
+      },
+    } as unknown as LoroDocumentManager;
+    const inherited = {
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      modeId: 'agent',
+      modelId: 'gpt-5.6-sol',
+      configOptionValues: { 'fast-mode': true },
+    };
+    const resolve = (input: Parameters<typeof buildMcpTurnDispatchConfig>[0]) =>
+      resolveEffectiveSessionCreateDispatchConfig({
+        manager,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        agentConfig: {
+          id: 'agent-1' as AgentConfigId,
+          machineId: 'machine-1' as MachineId,
+          name: 'Synthetic Codex',
+          cliType: 'builtin',
+          agentType: 'codex',
+          createdAt: '2026-10-02T00:00:00Z',
+        },
+        localOnly: true,
+        dispatchConfig: {
+          ...buildMcpTurnDispatchConfig(input),
+          frozenInheritedInputConfig: inherited,
+        },
+      });
+    await expect(resolve({})).resolves.toEqual({
+      modeId: 'agent',
+      modelId: 'gpt-5.6-sol',
+      configOptionValues: { 'fast-mode': true },
+      mcpServerIds: [],
+      inheritedDispatchConfig: {
+        modeId: 'agent',
+        modelId: 'gpt-5.6-sol',
+        configOptionValues: { 'fast-mode': true },
+      },
+      inheritSessionDefaults: false,
+    });
+    await expect(
+      resolve({ configOptionValues: { mode: 'read-only', model: 'gpt-5.5' } })
+    ).resolves.toEqual({
+      modeId: undefined,
+      modelId: undefined,
+      configOptionValues: { mode: 'read-only', model: 'gpt-5.5' },
+      mcpServerIds: [],
+      inheritSessionDefaults: false,
+    });
+    await expect(
+      resolve({
+        modeId: 'read-only',
+        modelId: 'gpt-5.5',
+        reasoningEffort: 'high',
+        planMode: true,
+        configOptionValues: { 'fast-mode': false },
+      })
+    ).resolves.toEqual({
+      modeId: 'read-only',
+      modelId: 'gpt-5.5',
+      configOptionValues: { 'fast-mode': false, reasoning_effort: 'high', plan_mode: true },
+      mcpServerIds: [],
+      inheritSessionDefaults: false,
+    });
+  });
+
+  it('validates semantic reasoning against a model selected by a raw option', () => {
+    const capability = createCapability('grok');
+    capability.modelReasoningEfforts = { 'grok-4.6': ['high'], 'grok-4.5': ['low'] };
+    expect(() =>
+      resolveCreateConfig(
+        { configOptionValues: { model: 'grok-4.5' }, reasoningEffort: 'high' },
+        capability
+      )
+    ).toThrow(/Invalid reasoning effort for model grok-4.5/);
+    expect(
+      resolveCreateConfig(
+        {
+          configOptionValues: { model: 'grok-4.5', permission_mode: 'ask' },
+          reasoningEffort: 'low',
+        },
+        capability
+      )
+    ).toMatchObject({
+      modelId: 'grok-4.5',
+      configOptionValues: { model: 'grok-4.5', permission_mode: 'ask', reasoning_effort: 'low' },
+    });
+    expect(
+      resolveCreateConfig(
+        { modelId: 'grok-4.6', configOptionValues: { model: 'grok-4.5' }, reasoningEffort: 'high' },
+        capability
+      ).modelId
+    ).toBe('grok-4.6');
+  });
+
+  it.each([
+    { modeId: 'unsupported' },
+    { configOptionValues: { unknown: true } },
+    { configOptionValues: { permission_mode: 'unsupported' } },
+    { configOptionValues: { permission_mode: false } },
+    { configOptionValues: { plan_mode: 'true' } },
+  ])('rejects unadvertised or mistyped selectors before dispatch: %j', (input) => {
+    expect(() => resolveCreateConfig(input, createCapability('grok'))).toThrow();
+  });
+
+  it('rejects only legacy Plan selectors that cannot coexist with the explicit mode', () => {
+    const capability = createCapability('claude');
+    expect(() => resolveCreateConfig({ modeId: 'auto', planMode: true }, capability)).toThrow(
+      /conflicts with explicit mode auto/
+    );
+    expect(() =>
+      resolveCreateConfig({ configOptionValues: { mode: 'auto' }, planMode: true }, capability)
+    ).toThrow(/conflicts with explicit mode auto/);
+    expect(resolveCreateConfig({ modeId: 'plan', planMode: true }, capability)).toEqual({
+      modeId: 'plan',
+    });
+    expect(resolveCreateConfig({ modeId: 'auto', planMode: false }, capability)).toEqual({
+      modeId: 'auto',
+    });
+  });
+
+  it.each(['session_create', 'session_create_many'] as const)(
+    'freezes explicit create permissions across a store reopen and binds retries to the selections (%s)',
+    async (kind) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'lody-mcp-create-config-'));
+      const storePath = path.join(root, 'operations.sqlite3');
+      let store = new LodyOperationStore(storePath, () => 1000);
+      const input = SessionCreateToolInputSchema.parse({
+        operationId: 'explicit-config',
+        prompt: 'Review synthetic code.',
+        modeId: 'default',
+        configOptionValues: { permission_mode: 'ask', plan_mode: true },
+      });
+      if (!('prompt' in input) || !input.operationId)
+        throw new Error('Expected an asynchronous create');
+      const resolved = resolveMcpSessionCreate(
+        input,
+        undefined,
+        { machineId: 'machine-1' },
+        undefined
+      );
+      const dispatchConfig = {
+        ...resolveCreateConfig(input, createCapability('grok')),
+        inheritSessionDefaults: false as const,
+      };
+      const command = buildResolvedMcpCreateCanonicalCommand(resolved);
+      const acceptance = {
+        workspaceId: 'workspace-1' as WorkspaceId,
+        ownerMachineId: 'machine-1' as MachineId,
+        requesterSessionId: 'requester-1' as SessionId,
+        requesterUserId: 'user-1',
+        operationId: input.operationId,
+        kind,
+        canonicalCommand: kind === 'session_create' ? command : { items: [command] },
+        frozenContinuationConfig: {
+          inputConfig: {},
+          sourceTurnId: 'source-1',
+          targetDispatchConfigs: [dispatchConfig],
+        },
+        initiatorChainDepth: 0,
+        createdAt: '2026-10-02T00:00:00Z',
+        deadlineAt: '2026-10-02T01:00:00Z',
+        items: [
+          {
+            status: 'active' as const,
+            target: { sessionId: 'target-1' as SessionId, userTurnId: 'turn-1' },
+            inputDurable: false,
+          },
+        ],
+      };
+      try {
+        store.accept(acceptance);
+        store.close();
+        store = new LodyOperationStore(storePath, () => 2000);
+        const retryCommand = buildResolvedMcpCreateCanonicalCommand(
+          resolveMcpSessionCreate(
+            { ...input, configOptionValues: { plan_mode: true, permission_mode: 'ask' } },
+            undefined,
+            { machineId: 'machine-1' },
+            undefined
+          )
+        );
+        const retry = store.findMatchingRetry(
+          acceptance.requesterSessionId,
+          input.operationId,
+          kind,
+          kind === 'session_create' ? retryCommand : { items: [retryCommand] },
+          'user-1',
+          'source-1'
+        );
+        expect(retry?.frozenContinuationConfig.targetDispatchConfigs).toEqual([dispatchConfig]);
+        expect(retry?.items[0]).toMatchObject({
+          target: { sessionId: 'target-1', userTurnId: 'turn-1' },
+        });
+        for (const changed of [
+          { modeId: 'plan' },
+          { configOptionValues: { permission_mode: 'always-approve', plan_mode: true } },
+        ]) {
+          const changedCommand = buildResolvedMcpCreateCanonicalCommand(
+            resolveMcpSessionCreate(
+              { ...input, ...changed },
+              undefined,
+              { machineId: 'machine-1' },
+              undefined
+            )
+          );
+          expect(() =>
+            store.findMatchingRetry(
+              acceptance.requesterSessionId,
+              input.operationId,
+              kind,
+              kind === 'session_create' ? changedCommand : { items: [changedCommand] },
+              'user-1',
+              'source-1'
+            )
+          ).toThrowError(expect.objectContaining({ code: 'OPERATION_ID_REUSED' }));
+        }
+      } finally {
+        store.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('defers run config to capability resolution instead of guessing ACP option ids', () => {
+    expect(
+      buildMcpTurnDispatchConfig({
+        modelId: 'gpt-5.6-sol',
+        reasoningEffort: 'high',
+        planMode: true,
+      })
+    ).toEqual({
+      modeId: undefined,
+      modelId: undefined,
+      configOptionValues: undefined,
+      runConfig: { modelId: 'gpt-5.6-sol', reasoningEffort: 'high', planMode: true },
+    });
+    expect(buildMcpTurnDispatchConfig({})).toEqual({
+      modeId: undefined,
+      modelId: undefined,
+      configOptionValues: undefined,
+    });
+  });
+
+  it('reports the run config choices an agent supports next to its stable id', () => {
+    expect(
+      summarizeAgentConfig(
+        {
+          id: 'agent-config-id',
+          machineId: 'machine-id',
+          name: 'Codex',
+          cliType: 'builtin',
+          agentType: 'codex',
+          createdAt: '2026-07-20T00:00:00.000Z',
+        },
+        {
+          cliType: 'builtin',
+          agentType: 'codex',
+          modes: [],
+          models: [],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'gpt-5.6-sol',
+              options: [{ value: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' }],
+            },
+            {
+              id: 'reasoning_effort',
+              name: 'Reasoning effort',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'medium',
+              options: [{ value: 'high', name: 'High' }],
+            },
+          ],
+          fetchedAt: 1,
+        }
+      ).runConfig
+    ).toEqual({
+      modes: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          options: [{ value: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' }],
+        },
+        {
+          id: 'reasoning_effort',
+          name: 'Reasoning effort',
+          category: 'thought_level',
+          type: 'select',
+          options: [{ value: 'high', name: 'High' }],
+        },
+      ],
+      models: [{ id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' }],
+      reasoningEffortValues: ['high'],
+      measuredForModelId: 'gpt-5.6-sol',
+      fastMode: false,
+      planMode: false,
+    });
+  });
+
+  it('returns local work contexts with the same projectId field accepted by create', () => {
+    const workContext = summarizeProjectRefForMcp({
+      kind: 'local',
+      localProjectId: 'project-id',
+      branch: 'feature/session-orchestration',
+      useWorktree: true,
+    });
+
+    expect(workContext).toEqual({
+      kind: 'local',
+      projectId: 'project-id',
+      branch: 'feature/session-orchestration',
+      worktree: true,
+    });
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'continue-1',
+        prompt: 'continue',
+        workContext,
+      }).success
+    ).toBe(true);
+  });
+
+  it('requires explicit chat and cancel targets and bounds list/history output', () => {
+    expect(SessionChatToolInputSchema.safeParse({ prompt: 'follow up' }).success).toBe(false);
+    expect(
+      SessionChatToolInputSchema.safeParse({ sessionId: 'target-session', prompt: 'follow up' })
+        .success
+    ).toBe(false);
+    expect(
+      SessionChatToolInputSchema.safeParse({
+        operationId: 'follow-up-1',
+        sessionId: 'target-session',
+        prompt: 'follow up',
+      }).success
+    ).toBe(true);
+    expect(SessionCancelToolInputSchema.safeParse({ sessionId: 'target-session' }).success).toBe(
+      true
+    );
+    expect(SessionCancelToolInputSchema.safeParse({}).success).toBe(false);
+    expect(SessionListToolInputSchema.safeParse({ limit: 100 }).success).toBe(true);
+    expect(SessionListToolInputSchema.safeParse({ limit: 101 }).success).toBe(false);
+    expect(SessionHistoryToolInputSchema.safeParse({ limit: 50 }).success).toBe(true);
+    expect(SessionHistoryToolInputSchema.safeParse({ limit: 51 }).success).toBe(false);
+    expect(SessionHistoryToolInputSchema.safeParse({ all: true }).success).toBe(false);
+    expect(
+      SessionChatToolInputSchema.safeParse({
+        sessionId: 'target-session',
+        prompt: 'follow up',
+        wait: true,
+        timeoutSeconds: 3_601,
+      }).success
+    ).toBe(false);
+  });
+
+  it('validates single and batch session renames', () => {
+    expect(SessionRenameToolInputSchema.safeParse({ title: 'Current title' }).success).toBe(true);
+    expect(
+      SessionRenameToolInputSchema.safeParse({ sessionId: 'session-1', title: 'New title' }).success
+    ).toBe(true);
+    expect(SessionRenameToolInputSchema.safeParse({ title: '   ' }).success).toBe(false);
+    expect(SessionRenameToolInputSchema.safeParse({ title: 'x'.repeat(201) }).success).toBe(false);
+
+    expect(
+      SessionRenameManyToolInputSchema.safeParse({
+        items: [
+          { sessionId: 'session-1', title: 'One' },
+          { sessionId: 'session-2', title: 'Two' },
+        ],
+      }).success
+    ).toBe(true);
+    expect(SessionRenameManyToolInputSchema.safeParse({ items: [] }).success).toBe(false);
+    expect(
+      SessionRenameManyToolInputSchema.safeParse({
+        items: [
+          { sessionId: 'session-1', title: 'One' },
+          { sessionId: 'session-1', title: 'Two' },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      SessionRenameManyToolInputSchema.safeParse({
+        items: Array.from({ length: 21 }, (_, index) => ({
+          sessionId: `session-${index}`,
+          title: `Title ${index}`,
+        })),
+      }).success
+    ).toBe(false);
+  });
+
+  it('resolves current session renames and preserves ordered independent results', async () => {
+    expect(
+      resolveSessionRenameItems(
+        [{ sessionId: 'current', title: 'Current title' }],
+        createMcpContext()
+      )
+    ).toEqual([{ sessionId: 'current-session-id', title: 'Current title' }]);
+    expect(() =>
+      resolveSessionRenameItems(
+        [
+          { sessionId: 'current', title: 'First' },
+          { sessionId: 'current-session-id', title: 'Second' },
+        ],
+        createMcpContext()
+      )
+    ).toThrow(/appear only once/);
+
+    const results = await applySessionRenameItems(
+      [
+        { sessionId: 'session-1' as SessionId, title: 'One' },
+        { sessionId: 'missing' as SessionId, title: 'Missing' },
+        { sessionId: 'session-3' as SessionId, title: 'Three' },
+      ],
+      async ({ sessionId }) => {
+        if (sessionId === 'missing') {
+          throw new LodyOperationStoreError(
+            'SESSION_NOT_FOUND',
+            'Session not found: missing',
+            false
+          );
+        }
+      }
+    );
+
+    expect(results).toEqual([
+      { sessionId: 'session-1', ok: true, title: 'One' },
+      {
+        sessionId: 'missing',
+        ok: false,
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: 'Session not found: missing',
+          retryable: false,
+        },
+      },
+      { sessionId: 'session-3', ok: true, title: 'Three' },
+    ]);
+  });
+
+  it('persists only existing sessions as user titles and confirms successful writes', async () => {
+    const upsertDocMeta = vi.fn(async () => undefined);
+    const waitUntilMetaSynced = vi.fn(async () => true);
+    const manager = {
+      repo: {
+        getDocMeta: vi.fn(async (roomId: string) =>
+          roomId === getSessionRoomId('missing' as SessionId)
+            ? undefined
+            : { meta: { id: roomId }, exists: true }
+        ),
+        upsertDocMeta,
+      },
+      waitUntilMetaSynced,
+    } as unknown as LoroDocumentManager;
+
+    const results = await persistSessionRenameItems(
+      manager,
+      [
+        { sessionId: 'session-1' as SessionId, title: 'One' },
+        { sessionId: 'missing' as SessionId, title: 'Missing' },
+        { sessionId: 'session-3' as SessionId, title: 'Three' },
+      ],
+      'mcp.session_rename_many:current-session-id'
+    );
+
+    expect(results).toEqual([
+      { sessionId: 'session-1', ok: true, title: 'One' },
+      {
+        sessionId: 'missing',
+        ok: false,
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: 'Session not found: missing',
+          retryable: false,
+        },
+      },
+      { sessionId: 'session-3', ok: true, title: 'Three' },
+    ]);
+    expect(upsertDocMeta.mock.calls).toEqual([
+      [getSessionRoomId('session-1' as SessionId), { title: 'One', titleSource: 'user' }],
+      [getSessionRoomId('session-3' as SessionId), { title: 'Three', titleSource: 'user' }],
+    ]);
+    expect(waitUntilMetaSynced).toHaveBeenCalledOnce();
+    expect(waitUntilMetaSynced).toHaveBeenCalledWith({
+      reason: 'mcp.session_rename_many:current-session-id',
+      timeoutMs: 30_000,
+    });
+  });
+
+  it('does not request write confirmation when every session is missing', async () => {
+    const waitUntilMetaSynced = vi.fn(async () => true);
+    const manager = {
+      repo: {
+        getDocMeta: vi.fn(async () => undefined),
+        upsertDocMeta: vi.fn(async () => undefined),
+      },
+      waitUntilMetaSynced,
+    } as unknown as LoroDocumentManager;
+
+    await expect(
+      persistSessionRenameItems(
+        manager,
+        [{ sessionId: 'missing' as SessionId, title: 'Missing' }],
+        'mcp.session_rename_many:current-session-id'
+      )
+    ).resolves.toEqual([
+      {
+        sessionId: 'missing',
+        ok: false,
+        error: {
+          code: 'SESSION_NOT_FOUND',
+          message: 'Session not found: missing',
+          retryable: false,
+        },
+      },
+    ]);
+    expect(manager.repo.upsertDocMeta).not.toHaveBeenCalled();
+    expect(waitUntilMetaSynced).not.toHaveBeenCalled();
+  });
+
+  it('accepts only the finite list filters and bounded batch shapes', () => {
+    expect(
+      SessionListToolInputSchema.safeParse({
+        archive: 'any',
+        openedBy: 'current',
+        executionContext: { kind: 'github', repo: 'loro-dev/lody' },
+        pullRequest: { exists: true, state: 'open', draft: false },
+      }).success
+    ).toBe(true);
+    expect(
+      SessionListToolInputSchema.safeParse({ pullRequest: { exists: false, state: 'open' } })
+        .success
+    ).toBe(false);
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({
+        operationId: 'batch-create-1',
+        defaults: { machineId: 'machine-id' },
+        items: [{ prompt: 'one' }, { prompt: 'two' }],
+      }).success
+    ).toBe(true);
+    expect(
+      SessionChatManyToolInputSchema.safeParse({
+        operationId: 'batch-chat-1',
+        items: [{ sessionId: 's', prompt: 'p' }],
+      }).success
+    ).toBe(true);
+    expect(() => assertBatchSize(21, 20)).toThrow(/BATCH_TOO_LARGE|between 1 and 20/);
+    expect(() => assertBatchSize(0, 20)).toThrow(/BATCH_TOO_LARGE|between 1 and 20/);
+    expect(SessionStatusManyToolInputSchema.safeParse({ sessionIds: ['a', 'b'] }).success).toBe(
+      true
+    );
+    expect(SessionStatusManyToolInputSchema.safeParse({ sessionIds: ['a', 'a'] }).success).toBe(
+      false
+    );
+    expect(() =>
+      assertDifferentMcpSession({ id: 'parent' as SessionId }, { id: 'child' as SessionId })
+    ).not.toThrow();
+    expect(() =>
+      assertDifferentMcpSession({ id: 'same' as SessionId }, { id: 'same' as SessionId })
+    ).toThrow(/own active session/);
+  });
+
+  it('keeps session and turn ids when an optional wait times out', () => {
+    const response = buildWaitErrorResponse(
+      {
+        ok: true,
+        sessionId: 'session-id',
+        workspaceId: 'workspace-id',
+        machineId: 'machine-id',
+        userTurnId: 'user-turn-id',
+      },
+      new Error('Timed out waiting for session turn completion after 1s.')
+    );
+
+    expect(response).toMatchObject({
+      ok: false,
+      sessionId: 'session-id',
+      userTurnId: 'user-turn-id',
+      error: 'Timed out waiting for session turn completion after 1s.',
+    });
+    expect(response).not.toHaveProperty('wait');
+  });
+
+  it('reads status from shallow history and queue without materializing bodies', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    for (let i = 0; i < 100; i++)
+      writer.append({
+        id: `a-${i}`,
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: 'large body'.repeat(100) }],
+        fileDiff: [],
+        finished: i < 99,
+      });
+    const sessionId = 'status-session' as SessionId;
+    const data = createLoroSessionData({ sessionId, doc, writer });
+    const manager = {
+      getOrCreateSessionDoc: async () => ({ sessionData: data, getMessageQueue: async () => [{}] }),
+    };
+    const spy = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(() => {
+      throw new Error('Status must not materialize a body');
+    });
+    try {
+      const result = await __lodyMcpServerInternals.readSessionExecutionSnapshot(
+        manager as never,
+        { id: sessionId } as never,
+        { working: false, source: 'none' }
+      );
+      expect(result).toMatchObject({ activeTurnId: 'a-99', queuedTurnCount: 1 });
+    } finally {
+      spy.mockRestore();
+      data.dispose();
+    }
+  });
+
+  it('derives one authoritative execution phase and state', () => {
+    expect(
+      resolveSessionExecutionSnapshot({
+        live: { working: false, source: 'none' },
+        queuedTurnCount: 1,
+      })
+    ).toEqual({
+      executionState: 'busy',
+      phase: 'queued',
+      queuedTurnCount: 1,
+    });
+    expect(
+      resolveSessionExecutionSnapshot({
+        live: { working: true, status: 'requestPermission', source: 'rpc' },
+        activeTurnId: 'assistant:turn-1',
+        queuedTurnCount: 1,
+      })
+    ).toEqual({
+      executionState: 'busy',
+      phase: 'waiting',
+      activeTurnId: 'assistant:turn-1',
+      queuedTurnCount: 1,
+    });
+  });
+
+  it('shares one remote Machine presence read across a batch', async () => {
+    const getOnlineMachineIds = vi.fn(async () => new Set(['remote-a', 'remote-b']));
+    const machineLiveness = makeMachineLivenessLookupForMcp(
+      { getOnlineMachineIds } as never,
+      createMcpContext()
+    );
+
+    await expect(
+      Promise.all([
+        machineLiveness('machine-id'),
+        machineLiveness('remote-a'),
+        machineLiveness('remote-b'),
+      ])
+    ).resolves.toEqual(['online', 'online', 'online']);
+    expect(getOnlineMachineIds).toHaveBeenCalledTimes(1);
+  });
+
+  it('separates a Machine absent from a joined presence room from one it could not check', async () => {
+    const joined = makeMachineLivenessLookupForMcp(
+      { getOnlineMachineIds: vi.fn(async () => new Set(['remote-a'])) } as never,
+      createMcpContext()
+    );
+    // A joined room that simply lacks the entry is real evidence of an offline Machine.
+    await expect(joined('remote-b')).resolves.toBe('offline');
+
+    const unavailable = makeMachineLivenessLookupForMcp(
+      { getOnlineMachineIds: vi.fn(async () => null) } as never,
+      createMcpContext()
+    );
+    // A null snapshot is "presence room unavailable" and must never read as offline:
+    // every dispatch guard blocks on 'offline' alone, so this is what kept a healthy
+    // remote Machine usable while presence was still joining.
+    await expect(unavailable('remote-b')).resolves.toBe('unknown');
+    // The local Machine never depends on the presence room to prove its own liveness.
+    await expect(unavailable('machine-id')).resolves.toBe('online');
+  });
+
+  it('truncates history text on Unicode boundaries with exact omitted bytes', () => {
+    const original = '🚀审查'.repeat(100);
+    const result = truncateUtf8HeadTail(original, 101);
+    expect(Buffer.byteLength(result.text, 'utf8')).toBeLessThanOrEqual(101);
+    expect(result.text).not.toContain('�');
+    expect(result.omittedBytes).toBe(
+      Buffer.byteLength(original, 'utf8') -
+        Buffer.byteLength(result.text.replace('\n…\n', ''), 'utf8')
+    );
+  });
+});

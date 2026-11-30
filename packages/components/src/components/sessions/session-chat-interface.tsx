@@ -1,0 +1,7194 @@
+import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
+import type { DocumentSelection } from '@/lib/document-selection';
+import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
+import { RepoSyncError, RepoTransportError } from 'loro-repo';
+import { useSessionPendingMessages } from '@/components/chat/session-pending-messages';
+import {
+  buildDraftUserHistoryEntry,
+  type SessionAttachmentDraft,
+} from '@/lib/session-attachment-draft';
+import { useSchedules } from '@/hooks/use-schedules';
+import { windowPreparationAtom } from '@/lib/window-preparation';
+import { conversationCopyRange } from '@/lib/conversation-copy-range';
+import { describeCopiedConversation } from '@/lib/describe-copied-conversation';
+import { SessionShareRequestCards } from '../sharing/session-share-request-cards';
+import { SessionWindowMenuItem } from '../session-window-menu-item';
+import {
+  MessageSelectionContext,
+  MessageSelectionToolbar,
+  useMessageSelection,
+} from '@/components/ai-gui/message-selection';
+import {
+  startTransition,
+  forwardRef,
+  memo,
+  useDeferredValue,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { useOpenSettings } from '../../hooks/use-open-settings';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  ArrowDown,
+  ArrowUp,
+  Archive,
+  ArchiveRestore,
+  ChevronDown,
+  Copy,
+  CornerLeftUp,
+  Ellipsis,
+  Folder,
+  GitBranch,
+  GitBranchPlus,
+  GitFork,
+  Github,
+  History,
+  Image,
+  LockKeyhole,
+  MessageCircle,
+  Monitor,
+  MoveHorizontal,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Share2,
+  Trash2,
+  UserRoundCog,
+  Users,
+  X,
+} from 'lucide-react';
+import { useRouter } from '@tanstack/react-router';
+import { Spinner } from '@lody/ui/spinner';
+import { Switch } from '@lody/ui/switch';
+import { Button } from '@lody/ui/button';
+import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
+import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
+import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
+import { resolveProgrammaticTurnAgentRole } from '@/lib/composer-agent-roles';
+import { mergeDropZoneHandlers, useDropZone } from '@/hooks/use-drop-zone';
+import { useSessionMentionDropZone } from '@/hooks/use-session-mention-drag';
+import {
+  SessionChatInputArea,
+  type SessionChatInputAreaHandle,
+  type SessionTurnAgentRoleSelection,
+} from './session-chat-input-area';
+import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
+import {
+  MessageQueueDisplay,
+  shouldRequestNativeQueueSteer,
+  useHasPendingQueueRecords,
+} from './message-queue';
+import { useTranslation } from 'react-i18next';
+import { toast } from '@/lib/toast';
+import type {
+  LocalProjectId,
+  MessageContent,
+  MessageQueueItemInput,
+  MessageQueueItem,
+  ProjectRef,
+  SessionHistory,
+  SessionHistoryParsed,
+  SessionFilePayload,
+  SessionId,
+  SessionInputBlock,
+  SessionLegacyMetaFields,
+  SessionMeta,
+  SessionPreviewDocState,
+  SessionStatus,
+  SessionTurnInputConfig,
+  CommentReferencePayload,
+  GitHubMergeMethod,
+  VisualAnnotationReferencePayload,
+} from '@lody/shared';
+import {
+  buildConversationMarkdown,
+  buildSessionTurnInputConfig,
+  countPendingQueuedUserTurns,
+  collectConversationMessages,
+  type ConversationMessage,
+  deriveSessionPullRequestReadiness,
+  evaluateBillingQuota,
+  FREE_SESSION_TURN_LIMIT,
+  FREE_SESSION_TURN_WARNING_REMAINING,
+  getAcpCapabilityCacheEntryAuthority,
+  getAcpCapabilityCacheKey,
+  getMachineFlockLocalProjects,
+  getProjectRefBranch,
+  getSessionPullRequestLegacyFields,
+  extractPromptPreviewFromInputBlocks,
+  getServerNow,
+  getSessionRoomId,
+  historyItemsToInputBlocks,
+  hasReportedPreviewTarget,
+  isSessionGoalCleared,
+  isSessionGoalActive,
+  normalizeSessionInputBlocks,
+  normalizeSessionTurnInputConfig,
+  resolveSessionAcpRuntimeConfig,
+  resolveSessionConversationConfig,
+  resolveSessionConversationSourceFence,
+  resolveVisibleSessionGoal,
+  resolveActiveAssistantTurnId,
+  resolveBaseBranchPreference,
+  resolveProjectGitHubRepo,
+  type McpServerId,
+} from '@lody/shared';
+import { useIsMobile } from '../../hooks/use-mobile';
+import { useStableCallback } from '@/hooks/use-stable-callback';
+import { useAppCapability } from '@/lib/app-platform';
+import { SessionShareDialog } from '@/components/sharing/session-share-dialog';
+import { SessionShareEditorPanel } from '@/components/sharing/session-share-panel';
+import { useSessionShareStatus } from '@/hooks/use-session-share-management';
+import {
+  conversationFontSizeAtom,
+  conversationWideModeAtom,
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+  getAllAgentConfigAtom,
+  queuedMessageBehaviorAtom,
+  userAtom,
+} from '@/atoms';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { browserOnlineAtom } from '@/atoms/control-connection';
+import {
+  docMetaCacheReadyAtom,
+  openedSessionsAtomFamily,
+  sessionMetaAtomFamily,
+} from '@/atoms/doc-meta';
+import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useDelayedFlag } from '@/hooks/use-delayed-flag';
+import { resolveSessionStatusStripState } from './session-status-strip';
+import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
+import {
+  resolveSessionConversationPreparationState,
+  type SessionConversationPreparationState,
+} from '@/lib/session-conversation-preparation';
+import { useAtomValue, useSetAtom } from 'jotai';
+import { cloudOperations } from '@/lib/cloud-api-operations';
+import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
+import { openExternalUrl } from '@/lib/native-browser';
+import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
+import { derivePrStatusFromDetails } from '@/lib/github-pr-details-state';
+import type { AgentSelection } from '@/components/shared/agent-selector';
+import SessionChatStream, {
+  type AssistantMessageAction,
+  type GoalCommand,
+  type MessageFileDiffEntriesByTurn,
+  type SessionChatStreamHandle,
+  type UserMessageEditMentionContext,
+  type UserMessageEditSubmission,
+} from '../ai-gui';
+import { MessageSendStatusContext } from '../ai-gui/message-send-status-context';
+import { format, formatDistanceToNow } from 'date-fns';
+import type { Locale } from 'date-fns';
+import { enUS } from 'date-fns/locale/en-US';
+import { zhCN } from 'date-fns/locale/zh-CN';
+import { buildSessionLink } from '@lody/shared/session-link';
+import { openSessionDeepLink } from '@/lib/session-deep-link';
+import { resolveSessionOpenInIdePathTarget } from '@/lib/session-open-in-ide-path';
+import {
+  buildPathLauncherLaunchInput,
+  buildPathLauncherProbes,
+  getAvailablePathLauncherOptions,
+  getPathLauncherId,
+  PATH_LAUNCHER_PREFERENCE_CHANGED_EVENT,
+  PATH_LAUNCHER_PREFERENCE_STORAGE_KEY,
+  readStoredPathLauncherPreference,
+  resolveSelectedPathLauncher,
+  writeStoredPathLauncherPreference,
+  type PathLauncherOption,
+} from '@/lib/session-path-launchers';
+import { withClassName } from '@/lib/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import * as stylex from '@stylexjs/stylex';
+import type { SessionSharingState } from '@/lib/session-sharing';
+import {
+  SessionAccessControl,
+  SessionArchivedBadge,
+  type SessionAccessAction,
+  type SessionShareEditorContext,
+  getSessionSharingDescription,
+  getSessionSharingLabel,
+  type SessionSharingTranslator,
+} from '@/components/session-sharing';
+
+import { Drawer } from '@lody/ui/drawer';
+import { Badge } from '@lody/ui/badge';
+import { Input } from '@lody/ui/input';
+import { Separator } from '@lody/ui/separator';
+import { Tooltip } from '@lody/ui/tooltip';
+import { useSessionDoc } from '@/hooks/use-session-doc';
+import { useSessionPendingConfig } from '@/hooks/use-session-pending-config';
+import { getSessionRunConfigDraftTargetKey } from '@/atoms/session-run-config-drafts';
+import { useSessionActions } from '@/hooks/use-session-actions';
+import { useWorkspaceMembers, type WorkspaceMember } from '@/hooks/use-workspace-members';
+import { UserAvatar } from '@/components/user-avatar';
+import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
+import { useResolvedTheme } from '../../theme-provider';
+import { PullRequestBadge } from './pull-request-badge';
+import { SessionInfoBar } from './session-info-bar';
+import { SessionPreviewPreload } from './session-preview-preload';
+import { CurrentSessionRelationsChip, useHasSessionRelations } from './session-relations-chip';
+import {
+  mapGitHubCheckRunToPrCiRun,
+  type ContextChipAction,
+  type PrCiRun,
+} from './session-info-chips';
+import {
+  resolveSessionInfoBarGitHubActionIds,
+  shouldDisableSessionInfoBarGitHubActionForHydration,
+} from './session-info-action-state';
+import {
+  getSessionGoalCommands,
+  GOAL_COMMAND_PENDING_TIMEOUT_MS,
+  isSessionPromptBusy,
+} from './session-goal-control';
+import { resolveSessionMessageSubmitRoute } from './session-message-submit-route';
+import {
+  CAPACITY_RETRY_CONTINUATION_PROMPT,
+  useCapacityAutoRetry,
+} from './use-capacity-auto-retry';
+import { useSessionDocStaleReport } from './use-session-doc-stale-report';
+import { buildFixCiErrorsPrompt, buildResolvePrConflictsPrompt } from './session-pr-prompts';
+import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
+import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
+import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
+import {
+  COMMIT_AND_PUSH_PROMPT,
+  CREATE_DRAFT_PR_BASE_PROMPT,
+  CREATE_DRAFT_PR_ORIGIN_PROMPT,
+  CREATE_PR_BASE_PROMPT,
+  CREATE_PR_ORIGIN_PROMPT,
+  PR_BRANCH_UPKEEP_PROMPT,
+  withPrBranchUpkeep,
+  withQuickActionOrigin,
+} from './create-pr-prompt';
+import { WorktreeIcon } from '@/components/icons/worktree-icon';
+import {
+  getSessionForkDestinationOptions,
+  SessionForkOptionTooltip,
+  type SessionForkDestination,
+  type SessionForkWorktreeAvailability,
+} from './session-fork-destination-menu';
+import { SessionAgentFileLinkMenuProvider } from './session-agent-file-link-menu';
+import { ConversationColumn } from '@/components/shared/conversation-column';
+import { SessionRelationCard } from '@/components/shared/session-relation-card';
+import {
+  resolveOpenedByNavigationTarget,
+  type SessionNavigationTarget,
+} from '@/lib/session-navigation';
+import { Menu } from '@/ui/menu';
+import {
+  isThoughtLevelSelector,
+  type AcpConfigOptionValue,
+  type AcpSelectConfigOptionSelector,
+} from '@/components/shared/acp-selector-options';
+import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
+import { useSessionAcpSelectorContext } from '@/hooks/use-session-acp-selector-context';
+import {
+  useAcpSessionConfigSelectionState,
+  useResolvedAcpSessionConfigSelection,
+} from '@/hooks/use-acp-session-config-selection';
+import { ErrorBoundary } from '@/components/error-boundary';
+import { MessageListErrorFallback } from './message-list-error-fallback';
+import { FamiconsCloudOfflineOutline } from '@/components/icons/famicons-cloud-offline-outline';
+import { NotificationPermissionPrompt } from './notification-permission-prompt';
+import { useAppStoreReviewPrompt } from '@/hooks/use-app-store-review-prompt';
+import {
+  FloatingPermissionRequest,
+  hasPendingPermissionRequest,
+  hasPendingAskUserQuestion,
+} from './floating-permission-request';
+import { SessionPin } from './session-pin';
+import { SessionPinContext, type SessionPinContextValue } from './session-pin-context';
+import { SessionSyncingIndicator } from './session-syncing-indicator';
+import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
+import {
+  resolveHistoryLiveSync,
+  type LiveTurnActivity,
+} from '@/components/ai-gui/assistant-turn-timing';
+import { useHistoryLiveWindow } from '@/hooks/use-history-live-window';
+import { sessionUnsentNewConversationAtomFamily } from '@/atoms/session-send-status';
+import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
+import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
+import { ChildTabEmptyState } from './child-tab-empty-state';
+import {
+  SessionConversationPage,
+  SessionConversationPageHeader,
+} from './session-conversation-page';
+import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
+import {
+  resolveUnstartedTrailingDispatchAtMs,
+  UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
+} from '@/lib/session-dispatch-state';
+import { shouldMarkSessionRead } from '@/lib/session-read-receipt';
+import { recordSessionRenderTrace, shortTraceId } from '@/lib/session-render-trace';
+import { getPathLauncherIcon } from '@/components/icons/path-launcher-icon';
+import {
+  extractIssuePRMentionsFromText,
+  useKnownIssuePrItems,
+} from '@/components/mentions/issue-pr-hash-mention';
+import { SessionSearchProvider } from './session-search-context';
+import {
+  buildSessionSearchResults,
+  normalizeSessionSearchQuery,
+  type SessionSearchBlock,
+  type SessionSearchResult,
+} from '@/lib/session-chat-search';
+import { useIncrementalSearchBlocks } from '@/hooks/use-incremental-search-blocks';
+import {
+  useConversationIndexRows,
+  useConversationTail,
+  useConversationVersion,
+  useTurn,
+} from '@/hooks/use-conversation-view';
+import {
+  collectConversationConfigSources,
+  countUserTurns,
+  resolveLastAssistantTurnIds,
+} from '@/lib/conversation-view';
+import {
+  latestGoalFromFacts,
+  latestProposedPlanFromFacts,
+  permissionRequestsFromFacts,
+  schedulingEntriesFromFacts,
+  useSessionTurnFacts,
+} from './session-turn-facts';
+import { AlertDialog } from '@/ui/dialog';
+import { resolveSessionHtmlAttachmentAction } from './session-html-attachment-action';
+
+const { formatLoroSyncError } = createLoroSyncErrorTools({ RepoSyncError, RepoTransportError });
+
+const styles = stylex.create({
+  historyTriggerIcon: { width: 'calc(var(--spacing) * 4)', height: 'calc(var(--spacing) * 4)' },
+  historyTriggerIconSpaced: { marginRight: 'calc(var(--spacing) * 2)' },
+  historySubtitle: {
+    color: colors.secondaryLabel,
+    fontSize: '0.875rem',
+    lineHeight: '1.25rem',
+  },
+  historyList: { marginTop: 'calc(var(--spacing) * 6)' },
+  historyEmpty: {
+    color: colors.secondaryLabel,
+    fontSize: '0.875rem',
+    lineHeight: '1.25rem',
+  },
+  historyRow: {
+    width: '100%',
+    paddingBlock: 'calc(var(--spacing) * 2)',
+    paddingInline: 'calc(var(--spacing) * 3)',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 'var(--radius-lg)',
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': {
+        ':hover': 'hsl(var(--hover))',
+      },
+    },
+    color: 'inherit',
+    textAlign: 'left',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+    transitionDuration: 'var(--default-transition-duration, 150ms)',
+    transitionTimingFunction:
+      'var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1))',
+    marginBlockStart: {
+      default: null,
+      ':not(:last-child)': 0,
+    },
+    marginBlockEnd: {
+      default: null,
+      ':not(:last-child)': 'calc(var(--spacing) * 2)',
+    },
+  },
+  historyRowSelected: {
+    borderColor: 'hsl(var(--border) / 0.7)',
+    backgroundColor: 'hsl(var(--selection))',
+    color: 'hsl(var(--selection-foreground))',
+  },
+  historyRowBody: { display: 'flex', alignItems: 'flex-start', gap: 'calc(var(--spacing) * 3)' },
+  historyStatusDot: {
+    width: 'calc(var(--spacing) * 2.5)',
+    height: 'calc(var(--spacing) * 2.5)',
+    marginTop: 'calc(var(--spacing) * 1)',
+    borderRadius: '9999px',
+  },
+  statusDotInfo: { backgroundColor: colors.accent },
+  statusDotWarning: { backgroundColor: colors.warning },
+  statusDotSuccess: { backgroundColor: colors.success },
+  statusDotError: { backgroundColor: colors.destructive },
+  statusDotNeutral: { backgroundColor: colors.secondaryLabel },
+  historyTextColumn: { minWidth: 0, flex: '1 1 0%' },
+  historyTitle: {
+    overflow: 'hidden',
+    fontSize: '0.875rem',
+    lineHeight: '1.25rem',
+    fontWeight: 500,
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  historyMeta: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 2)',
+    marginTop: 'calc(var(--spacing) * 1)',
+    color: colors.secondaryLabel,
+    fontSize: '0.75rem',
+    lineHeight: '1rem',
+  },
+  historyMetaText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  historySeparator: {
+    width: 'var(--spacing)',
+    height: 'var(--spacing)',
+    borderRadius: '9999px',
+    backgroundColor: colors.separator,
+  },
+  projectRoot: { minWidth: 0 },
+  projectLine: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    fontSize: '0.875rem',
+    lineHeight: 1.25,
+  },
+  projectIcon: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    color: colors.secondaryLabel,
+  },
+  projectIconGlyph: { width: 'calc(var(--spacing) * 3.5)', height: 'calc(var(--spacing) * 3.5)' },
+  projectTitle: {
+    overflow: 'hidden',
+    fontWeight: 500,
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  projectStatus: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1)',
+    color: colors.secondaryLabel,
+    fontSize: '0.75rem',
+    lineHeight: '1rem',
+  },
+  openedByColumn: {
+    paddingBlock: {
+      default: 'calc(var(--spacing) * 2)',
+      '@media (min-width: 640px)': 'calc(var(--spacing) * 3)',
+    },
+  },
+  pageOutlineOverlay: {
+    position: 'absolute',
+    inset: 0,
+    pointerEvents: 'none',
+    containerType: 'inline-size',
+  },
+  toolbarHeader: {
+    display: 'flex',
+    height: '100%',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1)',
+    paddingLeft: 'calc(var(--spacing) * 1)',
+    paddingRight: 'calc(var(--spacing) * 2)',
+  },
+  desktopHeaderActions: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 2)',
+  },
+  hiddenHeaderActions: { display: 'none' },
+  messageArea: { position: 'relative', minHeight: 0, flex: '1 1 0%' },
+  stream: { height: '100%' },
+  shareRequestsScroller: { maxHeight: '35vh', flexShrink: 0, overflowY: 'auto' },
+  shareRequestsColumn: { paddingInline: 'calc(var(--spacing) * 3)' },
+  headerMenuStaticRow: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    minHeight: 'calc(var(--spacing) * 8)',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 2)',
+    overflow: 'hidden',
+    paddingBlock: 'calc(var(--spacing) * 1.5)',
+    paddingInline: 'calc(var(--spacing) * 2)',
+    borderRadius: 'var(--radius-md)',
+    cursor: 'default',
+    userSelect: 'none',
+    fontSize: '13px',
+    lineHeight: 'calc(var(--spacing) * 4)',
+  },
+  menuIcon: { width: 'calc(var(--spacing) * 3.5)', height: 'calc(var(--spacing) * 3.5)' },
+  menuIconFixed: { flexShrink: 0 },
+  menuIconMuted: { color: colors.secondaryLabel },
+  menuTrailingIcon: { marginLeft: 'auto' },
+  menuCopyIcon: { width: 'calc(var(--spacing) * 3)', height: 'calc(var(--spacing) * 3)' },
+  menuBranchIcon: { marginTop: 'calc(var(--spacing) * 0.5)' },
+  menuText: { minWidth: 0, flex: '1 1 0%' },
+  menuTextTruncated: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  menuTextNormal: { fontWeight: 400 },
+  menuBranchValue: {
+    display: 'block',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  menuBaseBranch: {
+    fontSize: '0.68rem',
+    lineHeight: 'calc(var(--spacing) * 4)',
+    color: colors.secondaryLabel,
+  },
+  menuForkStatus: {
+    flexShrink: 0,
+    fontSize: '0.75rem',
+    lineHeight: '1rem',
+    color: colors.secondaryLabel,
+  },
+  machineAccessibleLabel: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    padding: 0,
+    margin: '-1px',
+    overflow: 'hidden',
+    clip: 'rect(0, 0, 0, 0)',
+    whiteSpace: 'nowrap',
+    borderWidth: 0,
+  },
+  searchShortcut: {
+    borderRadius: 'var(--radius-sm)',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--border) / 0.7)',
+    backgroundColor: 'hsl(var(--muted))',
+    paddingInline: 'var(--spacing)',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '10px',
+    lineHeight: 1,
+    color: colors.secondaryLabel,
+  },
+  searchOverlay: {
+    pointerEvents: 'auto',
+    position: 'absolute',
+    right: {
+      default: 'calc(var(--spacing) * 3)',
+      '@media (min-width: 640px)': 'calc(var(--spacing) * 4)',
+    },
+    top: {
+      default: 'calc(var(--spacing) * 3)',
+      '@media (min-width: 640px)': 'calc(var(--spacing) * 4)',
+    },
+    zIndex: 20,
+    width: {
+      default: 'min(360px, calc(100% - 1.5rem))',
+      '@media (min-width: 640px)': 'min(360px, calc(100% - 2rem))',
+    },
+  },
+  searchSurface: {
+    display: 'flex',
+    height: 'calc(var(--spacing) * 9)',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 0.5)',
+    borderRadius: 'var(--radius-lg)',
+    borderWidth: '0.5px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: {
+      default: 'hsl(var(--background) / 0.95)',
+      '@supports (backdrop-filter: var(--tw))': 'hsl(var(--background) / 0.85)',
+    },
+    paddingLeft: 'calc(var(--spacing) * 2.5)',
+    paddingRight: 'var(--spacing)',
+    boxShadow: '0 4px 12px -4px rgba(15,23,42,0.16), 0 1px 2px rgba(15,23,42,0.06)',
+    backdropFilter: 'blur(var(--blur-md))',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+    transitionDuration: 'var(--default-transition-duration, 150ms)',
+    transitionTimingFunction:
+      'var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1))',
+    ':focus-within': { borderColor: 'hsl(var(--ring) / 0.6)' },
+  },
+  searchSurfaceNoResults: {
+    borderColor: {
+      default: 'hsl(var(--destructive) / 0.3)',
+      ':focus-within': 'hsl(var(--destructive) / 0.6)',
+    },
+  },
+  searchIcon: {
+    color: 'hsl(var(--muted-foreground) / 0.8)',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+    transitionDuration: 'var(--default-transition-duration, 150ms)',
+    transitionTimingFunction:
+      'var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1))',
+  },
+  searchIconQuery: { color: colors.label },
+  searchIconNoResults: { color: 'hsl(var(--destructive) / 0.8)' },
+  searchCount: {
+    flexShrink: 0,
+    userSelect: 'none',
+    paddingInline: 'var(--spacing)',
+    fontSize: '11.5px',
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    letterSpacing: 'var(--tracking-tight)',
+    color: colors.secondaryLabel,
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+    transitionDuration: 'var(--default-transition-duration, 150ms)',
+    transitionTimingFunction:
+      'var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1))',
+  },
+  searchCountNoResults: { color: 'hsl(var(--destructive) / 0.9)' },
+  searchActions: { display: 'flex', alignItems: 'center', gap: '1px' },
+  headerPills: {
+    display: {
+      default: 'none',
+      '@container session-page (min-width: 800px)': 'flex',
+    },
+    alignItems: 'center',
+  },
+  headerLauncher: {
+    display: 'inline-flex',
+    height: 'calc(var(--spacing) * 6)',
+    flexShrink: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    borderRadius: 'var(--radius-md)',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.16)',
+      '@media (hover: hover)': {
+        ':hover': 'hsl(var(--foreground) / 0.28)',
+      },
+    },
+    backgroundColor: 'transparent',
+    paddingInline: 'calc(var(--spacing) * 2)',
+    fontSize: '0.7rem',
+    fontWeight: 500,
+    lineHeight: 'normal',
+    color: {
+      default: 'hsl(var(--foreground) / 0.8)',
+      '@media (hover: hover)': {
+        ':hover': colors.label,
+      },
+    },
+    outlineStyle: 'none',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+    transitionDuration: 'var(--default-transition-duration, 150ms)',
+    transitionTimingFunction:
+      'var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1))',
+    outline: {
+      default: null,
+      '@media (forced-colors: active)': '2px solid transparent',
+    },
+    outlineOffset: {
+      default: null,
+      '@media (forced-colors: active)': '2px',
+    },
+    '--tw-ring-shadow': {
+      default: null,
+      ':focus-visible':
+        'var(--tw-ring-inset,) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)',
+    },
+    '--tw-ring-color': {
+      default: null,
+      ':focus-visible': 'hsl(var(--ring) / 0.5)',
+    },
+    boxShadow: {
+      default: null,
+      ':focus-visible':
+        'var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow)',
+    },
+  },
+  headerLauncherPrimary: {
+    gap: 'var(--spacing)',
+    borderTopRightRadius: 0,
+    borderBottomRightRadius: 0,
+    borderRightWidth: 0,
+  },
+  headerLauncherSelect: {
+    borderTopLeftRadius: 0,
+    borderBottomLeftRadius: 0,
+    paddingInline: 'var(--spacing)',
+  },
+  headerLauncherLabel: { fontSize: '0.75rem', lineHeight: '1rem' },
+  composerContents: { display: 'contents' },
+  composerHidden: { display: 'none' },
+});
+
+function getErrorMessage(err: unknown): string {
+  const syncError = formatLoroSyncError(err);
+  if (syncError) return syncError;
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return String(err);
+}
+
+import { usePostHog } from '@posthog/react';
+import {
+  capturePostHogEvent,
+  capturePostHogOutcome,
+  getDurationSinceMs,
+  getPerformanceNowMs,
+} from '@/lib/posthog-analytics';
+import type { AnalyticsOutcome } from '@lody/shared';
+import { collectPendingScheduledTasksFromHistory, type PendingScheduledTask } from '@lody/shared';
+import {
+  getPullRequestNumber,
+  getPullRequestRepoFullName,
+  getSessionGitHubState,
+} from '@/lib/session-github-state';
+import {
+  resolveMachineDotlodyPath,
+  resolveSessionWorkspacePath,
+} from '@/lib/session-workspace-path';
+import { isNativeAppShell } from '@/lib/native-platform';
+import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
+import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
+import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
+
+// ── Path launcher options for "Open in" split button ──
+
+type ActionId = 'copy-path';
+
+interface ActionOption {
+  id: ActionId;
+  label: string;
+  Icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
+}
+
+const ACTION_OPTIONS: ActionOption[] = [{ id: 'copy-path', label: 'Copy Path', Icon: Copy }];
+
+const EMPTY_ASSISTANT_QUICK_ACTIONS: AssistantMessageAction[] = [];
+const DISPATCHING_TIMEOUT_MS = 15_000;
+/** Grace before the header "Syncing" spinner appears (kills session-switch flicker). */
+const TITLE_SYNCING_INDICATOR_DELAY_MS = 400;
+
+/** Exact ⌘F / Ctrl+F — no Alt/Shift/secondary primary mod. See find keydown handler. */
+const FIND_IN_CHAT_BINDING = 'Mod+F';
+
+const summarizeInputBlocksForAnalytics = (inputBlocks: readonly SessionInputBlock[]) => {
+  let textBlockCount = 0;
+  let imageCount = 0;
+  let commentReferenceCount = 0;
+  let visualAnnotationReferenceCount = 0;
+  let textLength = 0;
+
+  for (const block of inputBlocks) {
+    if (block.type === 'text') {
+      textBlockCount += 1;
+      textLength += block.text.length;
+    } else if (block.type === 'image') {
+      imageCount += 1;
+    } else if (block.type === 'comment_reference') {
+      commentReferenceCount += 1;
+    } else if (block.type === 'visual_annotation_reference') {
+      visualAnnotationReferenceCount += 1;
+    }
+  }
+
+  return {
+    text_block_count: textBlockCount,
+    image_count: imageCount,
+    comment_reference_count: commentReferenceCount,
+    visual_annotation_reference_count: visualAnnotationReferenceCount,
+    text_length: textLength,
+    has_text: textBlockCount > 0,
+    has_images: imageCount > 0,
+    has_comment_references: commentReferenceCount > 0,
+    has_visual_annotation_references: visualAnnotationReferenceCount > 0,
+  };
+};
+
+const getSessionAnalyticsProject = (project: {
+  kind: ProjectRef['kind'] | null;
+  repoFullName: string | null;
+  githubRepoFullName: string | null;
+  localProjectId: LocalProjectId | null;
+  sessionRepoFullName: string | undefined;
+}) => {
+  const trimRepoFullName = (repoFullName: string | null | undefined): string | undefined => {
+    const trimmed = repoFullName?.trim();
+    return trimmed ? trimmed : undefined;
+  };
+  const resolvedProjectRepo =
+    project.kind === 'github'
+      ? project.repoFullName
+      : project.kind === 'local'
+        ? project.githubRepoFullName
+        : null;
+  const repoFullName =
+    trimRepoFullName(resolvedProjectRepo) ?? trimRepoFullName(project.sessionRepoFullName) ?? null;
+  const projectKind =
+    project.kind === 'local'
+      ? 'local'
+      : project.kind === 'github' || repoFullName
+        ? 'github'
+        : 'chat';
+
+  return {
+    project_kind: projectKind,
+    repo_full_name: repoFullName,
+    local_project_id: project.kind === 'local' ? project.localProjectId : null,
+  };
+};
+
+// Session-end timing rolled up from history (spec §5.5 / §3.2). The schema
+// already stores per-turn start (`timestamp`/`startedAt`), `endedAt`, and
+// `permissionWaitMs` — these are aggregated here rather than tracked live so a
+// late client (resume/refresh) still reports a meaningful duration. `turn_count`
+// counts assistant turns; `duration_ms` spans the first turn start to the last
+// turn end; `permission_wait_ms` sums the per-turn waits.
+const summarizeSessionEndTiming = (
+  history:
+    | readonly Pick<
+        SessionHistory,
+        'role' | 'startedAt' | 'timestamp' | 'endedAt' | 'permissionWaitMs'
+      >[]
+    | undefined
+): {
+  turn_count: number;
+  duration_ms: number | null;
+  first_to_last_turn_ms: number | null;
+  permission_wait_ms: number | null;
+} => {
+  if (!history?.length) {
+    return {
+      turn_count: 0,
+      duration_ms: null,
+      first_to_last_turn_ms: null,
+      permission_wait_ms: null,
+    };
+  }
+
+  let turnCount = 0;
+  let firstTurnStart: number | null = null;
+  let lastTurnStart: number | null = null;
+  let lastTurnEnd: number | null = null;
+  let permissionWaitTotal = 0;
+  let sawPermissionWait = false;
+
+  for (const entry of history) {
+    if (entry.role !== 'assistant') {
+      continue;
+    }
+    turnCount += 1;
+    const start = parseTimestamp(entry.startedAt ?? entry.timestamp ?? null);
+    const end = parseTimestamp(entry.endedAt ?? null);
+    if (start != null) {
+      if (firstTurnStart == null) {
+        firstTurnStart = start;
+      }
+      lastTurnStart = start;
+    }
+    if (end != null) {
+      lastTurnEnd = end;
+    }
+    if (typeof entry.permissionWaitMs === 'number' && Number.isFinite(entry.permissionWaitMs)) {
+      permissionWaitTotal += entry.permissionWaitMs;
+      sawPermissionWait = true;
+    }
+  }
+
+  const positiveOrNull = (value: number | null): number | null =>
+    value != null && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+
+  const durationMs =
+    firstTurnStart != null && lastTurnEnd != null ? lastTurnEnd - firstTurnStart : null;
+  const firstToLastTurnMs =
+    firstTurnStart != null && lastTurnStart != null ? lastTurnStart - firstTurnStart : null;
+
+  return {
+    turn_count: turnCount,
+    duration_ms: positiveOrNull(durationMs),
+    first_to_last_turn_ms: positiveOrNull(firstToLastTurnMs),
+    permission_wait_ms: sawPermissionWait ? Math.round(permissionWaitTotal) : null,
+  };
+};
+
+const countSearchBlockTypes = (blocks: readonly SessionSearchBlock[]): Record<string, number> => {
+  const counts: Record<string, number> = {};
+  for (const block of blocks) {
+    counts[block.blockType] = (counts[block.blockType] ?? 0) + 1;
+  }
+  return counts;
+};
+
+const formatSessionDate = (value?: string, localeObj?: Locale) => {
+  if (!value) return '';
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return value;
+  return format(new Date(parsed), 'PPpp', { locale: localeObj });
+};
+
+const parseTimestamp = (value?: number | string | null): number | null => {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const asNumber = Number(trimmed);
+  if (Number.isFinite(asNumber)) return asNumber;
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : parsed;
+};
+
+const isTrackableRunningStatusType = (statusType: SessionStatus['type'] | undefined): boolean => {
+  return statusType === 'running' || statusType === 'requestPermission';
+};
+
+const STATUS_TONE_STYLES = {
+  info: styles.statusDotInfo,
+  warn: styles.statusDotWarning,
+  success: styles.statusDotSuccess,
+  error: styles.statusDotError,
+  neutral: styles.statusDotNeutral,
+} as const;
+
+type ToolCallMessage = Extract<MessageContent, { type: 'tool_call' }>;
+type ToolKind = NonNullable<ToolCallMessage['kind']>;
+type AgentActivity = 'thinking' | 'exploring' | 'writing' | 'imageGenerating';
+
+const WRITING_TOOL_KINDS = new Set<ToolKind>(['edit', 'write', 'delete', 'move']);
+const EXPLORING_TOOL_KINDS = new Set<ToolKind>([
+  'read',
+  'search',
+  'fetch',
+  'execute',
+  'bash',
+  'computer',
+  'mcp',
+]);
+const THINKING_TOOL_KINDS = new Set<ToolKind>(['think', 'switch_mode', 'other']);
+
+const isToolCallItem = (item: MessageContent): item is ToolCallMessage => item.type === 'tool_call';
+
+const resolveActivityFromToolKind = (kind?: ToolKind | null): AgentActivity => {
+  if (kind && WRITING_TOOL_KINDS.has(kind)) {
+    return 'writing';
+  }
+  if (kind && EXPLORING_TOOL_KINDS.has(kind)) {
+    return 'exploring';
+  }
+  if (kind && THINKING_TOOL_KINDS.has(kind)) {
+    return 'thinking';
+  }
+  return 'thinking';
+};
+
+const resolveActivityFromItems = (items: MessageContent[]): AgentActivity => {
+  let lastToolKind: ToolKind | null = null;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (!item || !isToolCallItem(item)) {
+      continue;
+    }
+    if (item.status === 'in_progress' || item.status === 'pending' || item.status === 'completed') {
+      return resolveActivityFromToolKind(item.kind ?? null);
+    }
+    if (lastToolKind == null && item.kind) {
+      lastToolKind = item.kind;
+    }
+  }
+  return resolveActivityFromToolKind(lastToolKind);
+};
+
+const resolveActivityFromHistory = (history?: readonly SessionHistory[]): AgentActivity => {
+  if (!history?.length) {
+    return 'thinking';
+  }
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index];
+    if (entry?.role !== 'assistant') {
+      continue;
+    }
+    const items = Array.isArray(entry.items) ? (entry.items as unknown as MessageContent[]) : [];
+    return resolveActivityFromItems(items);
+  }
+  return 'thinking';
+};
+
+const resolveActivityFromSessionStatus = (
+  status: SessionStatus | undefined
+): AgentActivity | null => {
+  if (status?.type === 'running' && status.activity === 'image_generation') {
+    return 'imageGenerating';
+  }
+  return null;
+};
+
+/**
+ * History and presence arrive independently. A finished assistant row cannot
+ * distinguish finalization from a new running goal prompt. Only the execution
+ * owner's finalizing phase selects the finalization label; the session stays busy.
+ */
+export const isSessionFinalizing = (liveStatus: SessionStatus | null | undefined): boolean =>
+  liveStatus?.type === 'running' && liveStatus.phase === 'finalizing';
+
+const resolveToneByStatus = (status: SessionStatus['type']) => {
+  switch (status) {
+    case 'running':
+      return 'info';
+    case 'initializing':
+      return 'info';
+    case 'requestPermission':
+      return 'warn';
+    case 'idle':
+      return 'neutral';
+  }
+  return 'neutral';
+};
+
+interface SessionHistoryButtonProps {
+  sessions: SessionMeta[];
+  activeSessionId: SessionId;
+  onSelectSession?: (sessionId: SessionId) => void;
+  compact?: boolean;
+}
+
+export function SessionHistoryButton({
+  sessions,
+  activeSessionId,
+  onSelectSession,
+  compact = false,
+}: SessionHistoryButtonProps) {
+  const { t, i18n } = useTranslation();
+  const isMobile = useIsMobile();
+  const [open, setOpen] = useState(false);
+  const localeObj = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const defaultSessionTitle = t('sessions.untitled', 'Untitled session');
+
+  const historySessions = useMemo(() => {
+    const map = new Map<SessionId, SessionMeta>();
+    sessions.forEach((session) => {
+      map.set(session.id, session);
+    });
+    return Array.from(map.values()).sort((a, b) => {
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, [sessions]);
+
+  const handleSelect = useCallback(
+    (sessionId: SessionId) => {
+      if (sessionId === activeSessionId) {
+        setOpen(false);
+        return;
+      }
+      onSelectSession?.(sessionId);
+      setOpen(false);
+    },
+    [activeSessionId, onSelectSession]
+  );
+
+  const trigger = (
+    <Button
+      variant={compact ? 'ghost' : 'secondary'}
+      size="small"
+      icon={compact}
+      className="shrink-0"
+      disabled={historySessions.length === 0}
+    >
+      <History
+        {...stylex.props(styles.historyTriggerIcon, !compact && styles.historyTriggerIconSpaced)}
+      />
+      {!compact && <span>{t('sessions.history', 'History')}</span>}
+    </Button>
+  );
+
+  return (
+    <Drawer.Root side={isMobile ? 'bottom' : 'end'} open={open} onOpenChange={setOpen}>
+      <Drawer.Trigger render={trigger} />
+      <Drawer.Content side={isMobile ? 'bottom' : 'end'} className="sm:max-w-md">
+        <Drawer.Header>
+          <Drawer.Title>{t('sessions.history', 'History')}</Drawer.Title>
+          <p {...stylex.props(styles.historySubtitle)}>{t('sessions.newSession.title')}</p>
+        </Drawer.Header>
+        <div {...stylex.props(styles.historyList)}>
+          {historySessions.length === 0 ? (
+            <div {...stylex.props(styles.historyEmpty)}>{t('sessions.noSessions')}</div>
+          ) : (
+            historySessions.map((session) => {
+              const sessionTitle = (session.title ?? '').trim() || defaultSessionTitle;
+              const createdAtLabel = (() => {
+                const parsed = Date.parse(session.createdAt);
+                if (Number.isNaN(parsed)) return session.createdAt;
+                return formatDistanceToNow(parsed, {
+                  addSuffix: true,
+                  locale: localeObj,
+                });
+              })();
+              const tone = resolveToneByStatus(session.status?.type ?? 'running');
+              const statusLabel = t(
+                `sessions.status.${session.status?.type ?? 'running'}` as const
+              );
+              const isActive = session.id === activeSessionId;
+
+              return (
+                <button
+                  key={session.id}
+                  {...stylex.props(styles.historyRow, isActive && styles.historyRowSelected)}
+                  onClick={() => handleSelect(session.id as SessionId)}
+                >
+                  <div {...stylex.props(styles.historyRowBody)}>
+                    <div
+                      {...stylex.props(styles.historyStatusDot, STATUS_TONE_STYLES[tone ?? 'info'])}
+                    />
+                    <div {...stylex.props(styles.historyTextColumn)}>
+                      <p {...stylex.props(styles.historyTitle)}>{sessionTitle}</p>
+                      <div {...stylex.props(styles.historyMeta)}>
+                        <span {...stylex.props(styles.historyMetaText)}>{createdAtLabel}</span>
+                        <span {...stylex.props(styles.historySeparator)} />
+                        <span {...stylex.props(styles.historyMetaText)}>{statusLabel}</span>
+                      </div>
+                    </div>
+                    {isActive && <Badge>{t('common.current', 'Current')}</Badge>}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </Drawer.Content>
+    </Drawer.Root>
+  );
+}
+
+/** Compact project/repo + branch info for the session header */
+export function SessionProjectInfo({
+  session,
+  isLoading,
+  isSyncing,
+  isMachineOffline,
+  t,
+  localProjectMeta,
+}: {
+  session: SessionMeta;
+  isLoading?: boolean;
+  isSyncing?: boolean;
+  isMachineOffline?: boolean;
+  t: (key: string, fallback: string) => string;
+  localProjectMeta?: { name?: string; rootPath?: string } | null;
+}) {
+  const project = session.project as
+    | { kind: 'github'; repoFullName?: string; branch?: string }
+    | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
+    | undefined;
+  const repoFullName = (resolveProjectGitHubRepo(project) ?? session.repoFullName)?.trim() ?? '';
+  const branch =
+    session.branchName?.trim() || getProjectRefBranch(project) || session.baseBranch?.trim() || '';
+  const isGitHub = project?.kind === 'github' || !!repoFullName;
+  const projectLabel = repoFullName || '';
+  // Local projects: resolve name/path from machine metadata
+  const localProjectName = localProjectMeta?.name ?? '';
+
+  const hasProjectInfo = !!(projectLabel || localProjectName || branch);
+
+  if (!hasProjectInfo) {
+    return (
+      <div {...stylex.props(styles.projectRoot)}>
+        <div {...stylex.props(styles.projectLine)}>
+          <span {...stylex.props(styles.projectIcon)}>
+            <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
+          </span>
+          <span {...stylex.props(styles.projectTitle)}>{t('sessions.chat', 'Chat')}</span>
+          {isLoading && (
+            <span {...stylex.props(styles.projectStatus)}>{t('common.loading', 'Loading')}</span>
+          )}
+          {isSyncing && <SessionSyncingIndicator />}
+          {isMachineOffline && (
+            <span
+              {...stylex.props(styles.projectStatus)}
+              title={t('sessions.machineOffline', 'Machine is offline')}
+            >
+              <FamiconsCloudOfflineOutline {...stylex.props(styles.projectIconGlyph)} />
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div {...stylex.props(styles.projectRoot)}>
+      <div {...stylex.props(styles.projectLine)}>
+        {(projectLabel || localProjectName) && (
+          <span {...stylex.props(styles.projectIcon)}>
+            {isGitHub ? (
+              <Github {...stylex.props(styles.projectIconGlyph)} />
+            ) : (
+              <Folder {...stylex.props(styles.projectIconGlyph)} />
+            )}
+          </span>
+        )}
+        <span {...stylex.props(styles.projectTitle)}>{projectLabel || localProjectName || ''}</span>
+        {isLoading && (
+          <span {...stylex.props(styles.projectStatus)}>{t('common.loading', 'Loading')}</span>
+        )}
+        {isSyncing && <SessionSyncingIndicator />}
+        {isMachineOffline && (
+          <span
+            {...stylex.props(styles.projectStatus)}
+            title={t('sessions.machineOffline', 'Machine is offline')}
+          >
+            <FamiconsCloudOfflineOutline {...stylex.props(styles.projectIconGlyph)} />
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Owner-transfer state for the "···" menu. Only resolved on multi-member
+ * workspaces — a solo workspace has nobody to hand the session to, so the
+ * caller passes `undefined` and the submenu never renders.
+ */
+export type SessionOwnerMenuState = {
+  members: WorkspaceMember[];
+  /** Current `SessionMeta.userId`; may name someone who already left. */
+  ownerUserId: string;
+  onChangeOwner: (userId: string) => void | Promise<void>;
+  /** Member whose write is still in flight — keeps the row from looking inert. */
+  pendingUserId?: string | null;
+};
+
+/**
+ * Navigation across the presentation-only "opened by" relationship (see
+ * `lib/session-opened-by-tree.ts`). Both directions live here so an
+ * MCP-opened independent Session can walk back to the Session that created it,
+ * and an opener can reach every Session it opened, from inside the
+ * conversation — not only from the sidebar tree.
+ */
+export type SessionOpenedByMenuState = {
+  /** The Session that created this one; navigation exists only while it resolves. */
+  openedBy?: {
+    sessionId: SessionId;
+    title: string;
+    target: SessionNavigationTarget | null;
+  } | null;
+  /** Independent Sessions this Session opened, oldest first. */
+  opened?: Array<{ sessionId: SessionId; title: string; target: SessionNavigationTarget }>;
+  onOpenSession: (target: SessionNavigationTarget) => void;
+};
+
+const SESSION_HEADER_MENU_CONTENT_CLASS =
+  'min-w-[200px] max-w-[290px] [&_[role=menuitem]]:min-h-8 [&_[role=menuitem]]:py-1.5';
+/** Session header "···" menu — context, visibility, sharing, and session actions. */
+export function SessionHeaderMenu({
+  session,
+  localProjectMeta,
+  workspacePath,
+  machineName,
+  onCopyConversationHistory,
+  onCopyUrl,
+  onOpenPublicShare,
+  sharing,
+  onShareWithTeam,
+  onShareAsImage,
+  onOpenSearch,
+  onFork,
+  isForking = false,
+  forkWorktreeAvailability = 'hidden',
+  onForkMenuOpen,
+  onRename,
+  owner,
+  openedByRelations,
+  onArchive,
+  onRestore,
+  onDelete,
+  compact = false,
+  openInIde,
+  t,
+}: {
+  session: SessionMeta;
+  localProjectMeta?: { name?: string; rootPath?: string } | null;
+  workspacePath?: string | null;
+  /** Session machine display name — shown as an info row (moved here from the
+   * old composer bottom bar so the composer stays a single footer row). */
+  machineName?: string | null;
+  onCopyConversationHistory?: () => void | Promise<void>;
+  onCopyUrl: () => void | Promise<void>;
+  /** Opens the page-owned static-share editor. Omitted when publishing is unavailable. */
+  onOpenPublicShare?: () => void;
+  sharing?: SessionSharingState;
+  onShareWithTeam?: () => void | Promise<void>;
+  /** Opens the share-as-image preview dialog. Pure local feature; no gating. */
+  onShareAsImage?: () => void;
+  onOpenSearch?: () => void | Promise<void>;
+  onFork?: (destination?: SessionForkDestination) => void | Promise<void>;
+  isForking?: boolean;
+  forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  onForkMenuOpen?: () => void;
+  onRename?: () => void | Promise<void>;
+  /** Multi-member workspaces only; omitted elsewhere. */
+  owner?: SessionOwnerMenuState;
+  /** Omitted when this Session neither opened nor was opened by another. */
+  openedByRelations?: SessionOpenedByMenuState;
+  onArchive?: () => void | Promise<void>;
+  onRestore?: () => void | Promise<void>;
+  onDelete?: () => void | Promise<void>;
+  compact?: boolean;
+  /** Electron path launchers; always listed in `⋯` so CSS-hidden pills stay reachable. */
+  openInIde?: {
+    options: PathLauncherOption[];
+    selected: PathLauncherOption;
+    onOpen: () => void;
+    onSelect: (launcher: PathLauncherOption) => void;
+  };
+  t: SessionSharingTranslator;
+}) {
+  const isArchived = !!session.isArchived;
+  const project = session.project as
+    | { kind: 'github'; repoFullName?: string; branch?: string }
+    | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
+    | undefined;
+  const repoFullName = (resolveProjectGitHubRepo(project) ?? session.repoFullName)?.trim() ?? '';
+  const isGitHub = project?.kind === 'github' || !!repoFullName;
+  const baseBranch = session.baseBranch?.trim() || getProjectRefBranch(project) || '';
+  const currentBranch = session.branchName?.trim() || '';
+  const showBranchInfo = Boolean(
+    (isGitHub || project?.kind === 'local') && (baseBranch || currentBranch)
+  );
+  const localPath = localProjectMeta?.rootPath ?? '';
+  const trimmedWorkspacePath = workspacePath?.trim() || '';
+  const branchDisplayValue = currentBranch || baseBranch;
+  const showBaseBranchContext = Boolean(
+    currentBranch && baseBranch && currentBranch !== baseBranch
+  );
+  const showProjectPath = !showBranchInfo && Boolean(localPath);
+  const showSessionContext = Boolean(
+    (isGitHub && repoFullName) || showBranchInfo || showProjectPath || machineName || sharing
+  );
+  const shareActionDisabled =
+    !onShareWithTeam ||
+    sharing?.visibility === 'unknown' ||
+    (sharing?.visibility === 'private' &&
+      (sharing.privateReason === 'machine-not-registered' || !sharing.canManage));
+  const conversationWide = useAtomValue(conversationWideModeAtom);
+  const setConversationWide = useSetAtom(conversationWideModeAtom);
+
+  const openedBySession = openedByRelations?.openedBy ?? null;
+  const openedSessions = openedByRelations?.opened ?? [];
+  const openedByRelationRows =
+    openedByRelations && (openedBySession || openedSessions.length > 0) ? (
+      <>
+        {openedBySession ? (
+          <Menu.Item
+            disabled={!openedBySession.target}
+            onClick={() => {
+              if (openedBySession.target) {
+                openedByRelations.onOpenSession(openedBySession.target);
+              }
+            }}
+            title={openedBySession.title}
+            icon={CornerLeftUp}
+          >
+            {t('sessions.openedBy.openOpener', 'Opened by')}: {openedBySession.title}
+          </Menu.Item>
+        ) : null}
+        {openedSessions.length > 0 ? (
+          <Menu.Submenu>
+            <Menu.SubmenuTrigger icon={GitBranchPlus}>
+              {t('sessions.openedBy.openedSessions', 'Opened sessions')} ({openedSessions.length})
+            </Menu.SubmenuTrigger>
+            <Menu.Content className="max-h-72 min-w-[200px] max-w-[280px] overflow-y-auto">
+              {openedSessions.map((opened) => (
+                <Menu.Item
+                  key={opened.sessionId}
+                  onClick={() => {
+                    openedByRelations.onOpenSession(opened.target);
+                  }}
+                  title={opened.title}
+                >
+                  {opened.title}
+                </Menu.Item>
+              ))}
+            </Menu.Content>
+          </Menu.Submenu>
+        ) : null}
+        <Menu.Separator />
+      </>
+    ) : null;
+
+  const openInIdeMenu = (() => {
+    if (!openInIde || openInIde.options.length === 0) return null;
+    const SelectedIcon = getPathLauncherIcon(openInIde.selected);
+    const openLabel = t('sessions.openInIde', 'Open in {{name}}', {
+      name: openInIde.selected.label,
+    });
+    if (openInIde.options.length === 1) {
+      return (
+        <Menu.Item icon={SelectedIcon} onClick={openInIde.onOpen}>
+          {openLabel}
+        </Menu.Item>
+      );
+    }
+    return (
+      <Menu.Submenu>
+        <Menu.SubmenuTrigger icon={SelectedIcon}>{openLabel}</Menu.SubmenuTrigger>
+        <Menu.Content>
+          <Menu.RadioGroup
+            value={getPathLauncherId(openInIde.selected)}
+            onValueChange={(launcherId) => {
+              const target = openInIde.options.find(
+                (option) => getPathLauncherId(option) === launcherId
+              );
+              if (target) openInIde.onSelect(target);
+            }}
+          >
+            {openInIde.options.map((launcher) => {
+              const launcherId = getPathLauncherId(launcher);
+              const LauncherIcon = getPathLauncherIcon(launcher);
+              return (
+                <Menu.RadioItem
+                  key={launcherId}
+                  value={launcherId}
+                  icon={LauncherIcon}
+                  indicator="check"
+                  indicatorSide="end"
+                >
+                  {launcher.label}
+                </Menu.RadioItem>
+              );
+            })}
+          </Menu.RadioGroup>
+        </Menu.Content>
+      </Menu.Submenu>
+    );
+  })();
+
+  const copyToClipboard = useCallback(
+    // successMessage names what was copied in a full sentence (e.g. "Base
+    // branch name copied to clipboard") — no raw value echo, which reads
+    // noisy for long paths/URLs.
+    (text: string, successMessage: string) => {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => toast.success(successMessage))
+        .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
+    },
+    [t]
+  );
+
+  return (
+    <>
+      <Menu.Root
+        onOpenChange={(open) => {
+          if (open) onForkMenuOpen?.();
+        }}
+      >
+        <Menu.Trigger
+          render={
+            <Button
+              variant="ghost"
+              icon
+              className="h-7 w-7 shrink-0 text-muted-foreground"
+              aria-label={t('sessions.moreActions', 'More actions')}
+            >
+              <Ellipsis {...stylex.props(styles.historyTriggerIcon)} />
+            </Button>
+          }
+        >
+          <Button
+            variant="ghost"
+            icon
+            className="h-7 w-7 shrink-0 text-muted-foreground"
+            aria-label={t('sessions.moreActions', 'More actions')}
+          >
+            <Ellipsis {...stylex.props(styles.historyTriggerIcon)} />
+          </Button>
+        </Menu.Trigger>
+        <Menu.Content align="end" className={SESSION_HEADER_MENU_CONTENT_CLASS}>
+          <SessionWindowMenuItem sessionId={session.id} dropdown />
+          {/* Identity stays inline: a group label wastes a row, and a submenu hides
+              repo/branch/machine behind another step. */}
+          {!compact && showSessionContext ? (
+            <>
+              {isGitHub && repoFullName ? (
+                <Menu.Item
+                  onClick={() =>
+                    copyToClipboard(
+                      repoFullName,
+                      t('sessions.repoCopied', 'Repository name copied to clipboard')
+                    )
+                  }
+                  title={repoFullName}
+                  aria-label={`${t('sessions.copyRepository', 'Copy repository')}: ${repoFullName}`}
+                  icon={Github}
+                  endContent={<Copy className="h-3 w-3 text-muted-foreground" />}
+                >
+                  {repoFullName}
+                </Menu.Item>
+              ) : null}
+
+              {showBranchInfo ? (
+                <Menu.Item
+                  onClick={() =>
+                    copyToClipboard(
+                      branchDisplayValue,
+                      currentBranch
+                        ? t(
+                            'sessions.currentBranchCopied',
+                            'Current branch name copied to clipboard'
+                          )
+                        : t('sessions.baseBranchCopied', 'Base branch name copied to clipboard')
+                    )
+                  }
+                  title={
+                    showBaseBranchContext
+                      ? `${branchDisplayValue}\n${t(
+                          'sessions.baseBranch',
+                          'Base branch'
+                        )}: ${baseBranch}`
+                      : branchDisplayValue
+                  }
+                  aria-label={`${
+                    currentBranch
+                      ? t('sessions.copyCurrentBranch', 'Copy current branch')
+                      : t('sessions.copyBaseBranch', 'Copy base branch')
+                  }: ${branchDisplayValue}`}
+                  icon={GitBranch}
+                  endContent={<Copy className="h-3 w-3 text-muted-foreground" />}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{branchDisplayValue}</span>
+                    {showBaseBranchContext ? (
+                      <span {...stylex.props(styles.menuBranchValue, styles.menuBaseBranch)}>
+                        {t('sessions.baseBranch', 'Base branch')}: {baseBranch}
+                      </span>
+                    ) : null}
+                  </span>
+                </Menu.Item>
+              ) : showProjectPath ? (
+                <Menu.Item
+                  onClick={() =>
+                    copyToClipboard(
+                      localPath,
+                      t('sessions.projectPathCopied', 'Project path copied to clipboard')
+                    )
+                  }
+                  title={localPath}
+                  aria-label={`${t('sessions.copyProjectPath', 'Copy project path')}: ${localPath}`}
+                  icon={Folder}
+                  endContent={<Copy className="h-3 w-3 text-muted-foreground" />}
+                >
+                  {localPath}
+                </Menu.Item>
+              ) : null}
+
+              {machineName ? (
+                <div {...stylex.props(styles.headerMenuStaticRow)}>
+                  <Monitor
+                    {...stylex.props(styles.menuIcon, styles.menuIconFixed, styles.menuIconMuted)}
+                  />
+                  <span {...stylex.props(styles.machineAccessibleLabel)}>
+                    {t('sessions.machineLabel', 'Machine')}:{' '}
+                  </span>
+                  <span {...stylex.props(styles.menuText, styles.menuTextTruncated)}>
+                    {machineName}
+                  </span>
+                  {project?.kind === 'local' ? (
+                    <Badge className="ml-auto">
+                      {session.isWorktree
+                        ? t('chat.workdir.worktree', 'Worktree')
+                        : t('chat.workdir.local', 'Local')}
+                    </Badge>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {sharing ? (
+                <Tooltip.Root>
+                  <Tooltip.Trigger
+                    delay={300}
+                    render={
+                      <div {...stylex.props(styles.headerMenuStaticRow)}>
+                        {sharing.visibility === 'team' ? (
+                          <Users
+                            {...stylex.props(
+                              styles.menuIcon,
+                              styles.menuIconFixed,
+                              styles.menuIconMuted
+                            )}
+                          />
+                        ) : sharing.visibility === 'private' ? (
+                          <LockKeyhole
+                            {...stylex.props(
+                              styles.menuIcon,
+                              styles.menuIconFixed,
+                              styles.menuIconMuted
+                            )}
+                          />
+                        ) : (
+                          <Spinner className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        <span
+                          {...stylex.props(
+                            styles.menuText,
+                            styles.menuTextTruncated,
+                            styles.menuTextNormal
+                          )}
+                        >
+                          {getSessionSharingLabel(t, sharing)}
+                        </span>
+                      </div>
+                    }
+                  />
+                  <Tooltip.Content side="left" className="max-w-64 px-2.5 py-2 text-xs">
+                    {getSessionSharingDescription(t, sharing)}
+                  </Tooltip.Content>
+                </Tooltip.Root>
+              ) : null}
+
+              <Menu.Separator />
+            </>
+          ) : null}
+
+          {/* View preference, not a session action: device-local toggle mirrored
+              from Settings > Appearance. It leads the action block — the page's
+              own display option, right after identity, like Notion's page
+              controls. A trailing Switch, not a checkmark; the row stays open
+              so the flip is visible. */}
+          <Menu.Item
+            closeOnClick={false}
+            onClick={() => setConversationWide(!conversationWide)}
+            icon={MoveHorizontal}
+            endContent={
+              <Switch
+                // The menu row owns keyboard focus. A tabbable nested switch
+                // otherwise receives initial focus even when opened by mouse.
+                tabIndex={-1}
+                checked={conversationWide}
+                onCheckedChange={(checked) => setConversationWide(checked === true)}
+                onClick={(event) => event.stopPropagation()}
+                aria-label={t('sessions.fullWidth', 'Full width')}
+                className="shrink-0"
+              />
+            }
+          >
+            {t('sessions.fullWidth', 'Full width')}
+          </Menu.Item>
+
+          {openedByRelationRows}
+
+          {openInIdeMenu}
+
+          {onOpenPublicShare && (
+            <Menu.Item icon={Share2} onClick={onOpenPublicShare}>
+              {t('sharing.manager.title', 'Share')}
+            </Menu.Item>
+          )}
+
+          {onOpenSearch && (
+            <Menu.Item
+              icon={Search}
+              onClick={() => {
+                void onOpenSearch();
+              }}
+            >
+              {t('sessions.findInConversation', 'Find in session')}
+            </Menu.Item>
+          )}
+
+          {onFork || onCopyConversationHistory ? (
+            <Menu.Submenu>
+              <Menu.SubmenuTrigger
+                icon={isForking ? <Spinner size="small" label={null} /> : GitFork}
+              >
+                {t('sessions.forkSession', 'Fork session')}
+              </Menu.SubmenuTrigger>
+              <Menu.Content className="min-w-[13rem]">
+                {onFork &&
+                  !isArchived &&
+                  getSessionForkDestinationOptions(t, forkWorktreeAvailability).map((option) => {
+                    const disabled = option.disabled || isForking;
+                    const item = (
+                      <Menu.Item
+                        key={option.id}
+                        disabled={disabled}
+                        onClick={() => {
+                          void onFork(option.id);
+                        }}
+                        icon={
+                          option.id === 'new-worktree' ? (
+                            <WorktreeIcon className="h-full w-full" />
+                          ) : (
+                            <Folder size="100%" />
+                          )
+                        }
+                        endContent={
+                          option.status ? (
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {option.status}
+                            </span>
+                          ) : undefined
+                        }
+                      >
+                        {option.label}
+                      </Menu.Item>
+                    );
+                    // The submenu usually opens toward the conversation, so the
+                    // explanation sits on that side instead of over the parent menu.
+                    return disabled ? (
+                      item
+                    ) : (
+                      <SessionForkOptionTooltip
+                        key={option.id}
+                        description={option.description}
+                        side="left"
+                      >
+                        {item}
+                      </SessionForkOptionTooltip>
+                    );
+                  })}
+                {onCopyConversationHistory && (
+                  <Menu.Item
+                    icon={Copy}
+                    onClick={() => {
+                      void onCopyConversationHistory();
+                    }}
+                  >
+                    {t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
+                  </Menu.Item>
+                )}
+              </Menu.Content>
+            </Menu.Submenu>
+          ) : null}
+
+          {onRename && !isArchived && (
+            <Menu.Item
+              icon={Pencil}
+              onClick={() => {
+                void onRename();
+              }}
+            >
+              {t('sidebar.renameChat.title', 'Rename Chat')}
+            </Menu.Item>
+          )}
+
+          {owner && !isArchived ? (
+            <Menu.Submenu>
+              <Menu.SubmenuTrigger icon={UserRoundCog}>
+                {t('sessions.owner.change', 'Change owner')}
+              </Menu.SubmenuTrigger>
+              <Menu.Content className="max-h-72 min-w-[200px] max-w-[280px] overflow-y-auto">
+                <Menu.RadioGroup
+                  value={owner.ownerUserId}
+                  onValueChange={(userId) => {
+                    // Guard in the handler, not just via `disabled`: the
+                    // menu stays mounted while the write is in flight.
+                    if (userId === owner.ownerUserId || owner.pendingUserId != null) return;
+                    void owner.onChangeOwner(userId);
+                  }}
+                >
+                  {owner.members.map((member) => {
+                    const isPending = owner.pendingUserId === member.userId;
+                    return (
+                      <Menu.RadioItem
+                        key={member.userId}
+                        value={member.userId}
+                        disabled={owner.pendingUserId != null}
+                        title={member.email ?? member.name}
+                        indicator="check"
+                        indicatorSide="end"
+                        endContent={
+                          isPending ? <Spinner className="h-3.5 w-3.5 shrink-0" /> : undefined
+                        }
+                      >
+                        <UserAvatar
+                          user={{ id: member.userId, name: member.name, image: member.image }}
+                          size="mini"
+                          className="shrink-0"
+                        />
+                        {member.name}
+                      </Menu.RadioItem>
+                    );
+                  })}
+                </Menu.RadioGroup>
+              </Menu.Content>
+            </Menu.Submenu>
+          ) : null}
+
+          {/* Copy URL stays in the Copy submenu even for private sessions (the
+              link still works for the owner); sharing is a separate action that
+              only appears while the conversation isn't team-visible. */}
+          {sharing && sharing.visibility !== 'team' ? (
+            <Menu.Item
+              disabled={shareActionDisabled}
+              onClick={() => {
+                void onShareWithTeam?.();
+              }}
+              icon={
+                sharing.visibility === 'unknown' ? (
+                  <Spinner size="small" label={null} />
+                ) : sharing.privateReason === 'machine-not-registered' ? (
+                  <Monitor size="100%" />
+                ) : sharing.canManage ? (
+                  Users
+                ) : (
+                  LockKeyhole
+                )
+              }
+            >
+              {sharing.visibility === 'unknown'
+                ? t('sessions.sharing.loadingAction', 'Checking sharing…')
+                : sharing.privateReason === 'machine-not-registered'
+                  ? t(
+                      'sessions.sharing.registerDeviceToShare',
+                      'Register this device before sharing'
+                    )
+                  : sharing.canManage
+                    ? t('sessions.sharing.shareWithTeam', 'Share with team…')
+                    : t('sessions.sharing.onlyOwnerCanShare', 'Only the device owner can share')}
+            </Menu.Item>
+          ) : null}
+
+          <Menu.Submenu>
+            <Menu.SubmenuTrigger icon={Copy}>{t('sessions.copy', 'Copy')}</Menu.SubmenuTrigger>
+            <Menu.Content className="min-w-[200px]">
+              {showBaseBranchContext ? (
+                <>
+                  <Menu.Item
+                    onClick={() =>
+                      copyToClipboard(
+                        baseBranch,
+                        t('sessions.baseBranchCopied', 'Base branch name copied to clipboard')
+                      )
+                    }
+                    title={baseBranch}
+                    icon={GitBranch}
+                  >
+                    {t('sessions.copyBaseBranch', 'Copy base branch')}
+                  </Menu.Item>
+                  <Menu.Separator />
+                </>
+              ) : null}
+              <Menu.Item
+                onClick={() =>
+                  copyToClipboard(
+                    trimmedWorkspacePath,
+                    t('sessions.workspacePathCopied', 'Session workspace path copied to clipboard')
+                  )
+                }
+                disabled={!trimmedWorkspacePath}
+                title={
+                  trimmedWorkspacePath ||
+                  t('sessions.copyPathUnavailable', 'Workspace path unavailable')
+                }
+                icon={Copy}
+              >
+                {t('sessions.copyPath', 'Copy path')}
+              </Menu.Item>
+              <Menu.Item
+                onClick={() => {
+                  void onCopyConversationHistory?.();
+                }}
+                disabled={!onCopyConversationHistory}
+                title={
+                  onCopyConversationHistory
+                    ? undefined
+                    : t(
+                        'sessions.copyConversationHistoryUnavailable',
+                        'Conversation history is unavailable for this tab'
+                      )
+                }
+                icon={Copy}
+              >
+                {t('sessions.copyAsMarkdown', 'Copy as Markdown')}
+              </Menu.Item>
+              <Menu.Item
+                onClick={() => {
+                  void onCopyUrl();
+                }}
+                icon={Copy}
+              >
+                {t('sessions.copyUrl', 'Copy URL')}
+              </Menu.Item>
+            </Menu.Content>
+          </Menu.Submenu>
+
+          <Menu.Item
+            disabled={!onShareAsImage}
+            onClick={() => {
+              onShareAsImage?.();
+            }}
+            icon={Image}
+          >
+            {t('sessions.shareAsImage', 'Share as image…')}
+          </Menu.Item>
+
+          {/* Archive / Restore + Delete */}
+          {isArchived
+            ? (onRestore || onDelete) && (
+                <>
+                  <Menu.Separator />
+                  {onRestore && (
+                    <Menu.Item
+                      onClick={() => {
+                        void onRestore();
+                      }}
+                      icon={ArchiveRestore}
+                    >
+                      {t('archive.restore', 'Restore session')}
+                    </Menu.Item>
+                  )}
+                  {onDelete && (
+                    <Menu.Item
+                      tone="destructive"
+                      onClick={() => {
+                        void onDelete();
+                      }}
+                      icon={Trash2}
+                    >
+                      {t('archive.delete', 'Delete permanently')}
+                    </Menu.Item>
+                  )}
+                </>
+              )
+            : onArchive && (
+                <>
+                  <Menu.Separator />
+                  <Menu.Item
+                    onClick={() => {
+                      void onArchive();
+                    }}
+                    icon={Archive}
+                  >
+                    {t('sessions.archive', 'Archive session')}
+                  </Menu.Item>
+                </>
+              )}
+        </Menu.Content>
+      </Menu.Root>
+    </>
+  );
+}
+
+export function SessionSearchBar({
+  query,
+  currentIndex,
+  totalCount,
+  inputRef,
+  onQueryChange,
+  onPrevious,
+  onNext,
+  onClose,
+  t,
+}: {
+  query: string;
+  currentIndex: number;
+  totalCount: number;
+  inputRef: { current: HTMLInputElement | null };
+  onQueryChange: (value: string) => void;
+  onPrevious: () => void;
+  onNext: () => void;
+  onClose: () => void;
+  t: (key: string, fallback: string, vars?: Record<string, unknown>) => string;
+}) {
+  const hasQuery = query.length > 0;
+  const hasResults = totalCount > 0;
+  const noResults = hasQuery && !hasResults;
+
+  const countLabel = hasResults
+    ? t('sessions.searchResultPosition', '{{current}} / {{total}}', {
+        current: currentIndex + 1,
+        total: totalCount,
+      })
+    : hasQuery
+      ? t('sessions.searchNoResults', 'No results')
+      : '';
+
+  const renderNavButton = (
+    Icon: typeof ArrowUp,
+    label: string,
+    shortcut: string,
+    onClick: () => void
+  ) => {
+    const button = (
+      <Button
+        type="button"
+        variant="ghost"
+        icon
+        className="h-6 w-6 shrink-0 rounded-md text-muted-foreground transition-colors hover:bg-hover hover:text-foreground disabled:pointer-events-none disabled:text-muted-foreground/40"
+        disabled={!hasResults}
+        onClick={onClick}
+        aria-label={label}
+      >
+        <Icon {...stylex.props(styles.menuIcon)} strokeWidth={2} />
+      </Button>
+    );
+    if (!hasResults) return button;
+    return (
+      <Tooltip.Root>
+        <Tooltip.Trigger delay={400} render={button} />
+        <Tooltip.Content side="bottom" className="flex items-center gap-1.5 px-2 py-1 text-[11px]">
+          <span>{label}</span>
+          <span {...stylex.props(styles.searchShortcut)}>{shortcut}</span>
+        </Tooltip.Content>
+      </Tooltip.Root>
+    );
+  };
+
+  return (
+    <div {...stylex.props(styles.searchOverlay)}>
+      <div
+        role="search"
+        {...withClassName(
+          stylex.props(styles.searchSurface, noResults && styles.searchSurfaceNoResults),
+          'group/search'
+        )}
+      >
+        <Search
+          {...stylex.props(
+            styles.menuIcon,
+            styles.menuIconFixed,
+            styles.searchIcon,
+            hasQuery && styles.searchIconQuery,
+            noResults && styles.searchIconNoResults
+          )}
+          strokeWidth={2}
+        />
+        <Input
+          ref={inputRef}
+          type="search"
+          value={query}
+          onChange={(event) => onQueryChange(event.target.value)}
+          placeholder={t('sessions.findInConversation', 'Find in session')}
+          aria-label={t('sessions.findInConversation', 'Find in session')}
+          className="h-7 min-w-0 flex-1 border-0 bg-transparent px-1.5 py-0 text-[13px] tracking-tight shadow-none placeholder:text-muted-foreground/70 focus-visible:ring-0 [&::-webkit-search-cancel-button]:hidden"
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              if (event.shiftKey) {
+                onPrevious();
+              } else {
+                onNext();
+              }
+              return;
+            }
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              if (query) {
+                onQueryChange('');
+                return;
+              }
+              onClose();
+            }
+          }}
+        />
+
+        {hasQuery && (
+          <span
+            {...stylex.props(styles.searchCount, !hasResults && styles.searchCountNoResults)}
+            aria-live="polite"
+          >
+            {countLabel}
+          </span>
+        )}
+
+        <Separator orientation="vertical" className="mx-0.5 h-4 bg-border/60" />
+
+        <div {...stylex.props(styles.searchActions)}>
+          {renderNavButton(
+            ArrowUp,
+            t('sessions.previousResult', 'Previous result'),
+            '⇧↵',
+            onPrevious
+          )}
+          {renderNavButton(ArrowDown, t('sessions.nextResult', 'Next result'), '↵', onNext)}
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              delay={400}
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  icon
+                  className="h-6 w-6 shrink-0 rounded-md text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+                  onClick={onClose}
+                  aria-label={t('common.close', 'Close')}
+                >
+                  <X {...stylex.props(styles.menuIcon)} strokeWidth={2} />
+                </Button>
+              }
+            />
+            <Tooltip.Content
+              side="bottom"
+              className="flex items-center gap-1.5 px-2 py-1 text-[11px]"
+            >
+              <span>{t('common.close', 'Close')}</span>
+              <span {...stylex.props(styles.searchShortcut)}>Esc</span>
+            </Tooltip.Content>
+          </Tooltip.Root>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface SessionChatInterfaceProps {
+  claimNavigationFocus?: () => boolean;
+  session: SessionMeta;
+  workspaceSession?: SessionMeta | null;
+  className?: string;
+  hideHeader?: boolean;
+  /** Renders the root conversation's existing header controller in the desktop tab row. */
+  toolbar?: SessionChatToolbar;
+  onFileDiffClick?: (turnId: string, filePath: string) => void;
+  onFilePathClick?: (filePath: string) => void;
+  /** Opens an agent-uploaded HTML source path directly in rendered file preview. */
+  onOpenHtmlFile?: (filePath: string) => void;
+  messageFileDiffEntriesByTurn?: MessageFileDiffEntriesByTurn;
+  /** Optional replacement for the GitHub badge area in the header. */
+  headerActionsSlot?: React.ReactNode;
+  /** Optional action rendered after the session menu at the far right of the header. */
+  headerEndSlot?: React.ReactNode;
+  /** Optional action rendered before the session title at the far left of the header. */
+  headerStartSlot?: React.ReactNode;
+  /** Optional override for split header/message layouts where another surface owns doc sync. */
+  titleSyncing?: boolean;
+  /** Content rendered between the header and message area (e.g. tab bar) */
+  subHeader?: React.ReactNode;
+  /** When true, hide the message area and input but keep the header and subHeader visible */
+  hideMessageArea?: boolean;
+  /** When false, keep the local doc mounted without holding the remote room subscription. */
+  syncEnabled?: boolean;
+  /**
+   * Whether this mounted surface is actually on screen. Session tabs and side
+   * chats stay mounted while hidden, so the read receipt must be gated on real
+   * visibility: otherwise opening a parent session marks every one of its
+   * sub-sessions read without the user ever seeing them.
+   */
+  isVisible?: boolean;
+  /** External imported history is refreshing; input remains editable but sending is blocked. */
+  isExternalHistoryRefreshing?: boolean;
+  /** Display label for the external history provider currently refreshing. */
+  externalHistoryProviderLabel?: string;
+  /** Called when a comment reference chip is clicked to navigate to the comment in diff */
+  onNavigateToComment?: (reference: CommentReferencePayload) => void;
+  /** Called whenever comment references attached to the input change. */
+  onCommentReferencesChange?: (references: CommentReferencePayload[]) => void;
+  /** Called whenever visual annotation references attached to the input change. */
+  onVisualAnnotationReferencesChange?: (references: VisualAnnotationReferencePayload[]) => void;
+  /** Called after a send containing visual annotation references is accepted. */
+  onVisualAnnotationReferencesSubmitted?: (
+    references: VisualAnnotationReferencePayload[]
+  ) => void | Promise<void>;
+  /** Explicitly marks this as a child tab session (shows guided landing instead of empty state) */
+  isChildTab?: boolean;
+  /** Title of the parent session, used in child tab empty state */
+  parentSessionTitle?: string;
+  /** Called to archive the current session */
+  onArchiveSession?: () => void | Promise<void>;
+  /** Called to restore the current session when it is archived */
+  onRestoreSession?: () => void | Promise<void>;
+  /** Called to permanently delete the current session when it is archived */
+  onDeleteSession?: () => void | Promise<void>;
+  /** External callback for opening search (used when header and message area are split) */
+  onOpenSearch?: () => void | Promise<void>;
+  /** External callback for copying conversation history (used when header and message area are split) */
+  onCopyConversationHistory?: () => void | Promise<void>;
+  /** External rename request for split header/message layouts. */
+  onRequestRename?: () => void | Promise<void>;
+  /** External latest-assistant fork callback for split header/message layouts. */
+  onForkSession?: (destination?: SessionForkDestination) => void | Promise<void>;
+  /** Effective team/private visibility for the session shown in the header menu. */
+  sharing?: SessionSharingState;
+  /** Request the parent-owned confirmation flow for a private session. */
+  onShareWithTeam?: () => void | Promise<void>;
+  /** Opens the parent-owned share-as-image preview dialog. */
+  onShareAsImage?: () => void;
+  /** Called when the user clicks the PR badge and wants to open the in-app PR tab. */
+  onOpenPrTab?: (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => void;
+  /** Session associated with the header Browser button. Defaults to `session`. */
+  browserActionSession?: SessionMeta | null;
+  /** Called when the user wants to open the Browser panel. */
+  onOpenBrowser?: () => void;
+  onOpenIosSimulator?: () => void;
+  /** Opens Browser without forcing a newly reported candidate navigation. */
+  onOpenExistingBrowser?: () => void;
+  /**
+   * 'page' renders the full header; 'toolbar' renders compact controls inline.
+   * Desktop SessionDetail uses `toolbar.container` to portal those controls from
+   * the conversation's existing controller into its tab row.
+   */
+  headerVariant?: 'page' | 'toolbar';
+  /**
+   * When false, this surface still accepts a session-mention drop but does not
+   * paint the page mask. Used under `SessionMentionDropLayer`, which owns one
+   * overlay for the whole keep-alive tab stack.
+   */
+  paintSessionMentionOverlay?: boolean;
+  /** All-Changes totals for the context strip; null/undefined hides the diffstat. */
+  changesDiffStat?: { add: number; del: number } | null;
+  /** Called when the context strip's diffstat is clicked. */
+  onOpenAllChanges?: () => void;
+  /** Native ACP fork action for the latest completed assistant turn. */
+  onForkLastAssistant?: (turnId: string, destination?: SessionForkDestination) => void;
+  forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  onForkWorktreeMenuOpen?: () => void;
+  forkingAssistantMessageId?: string | null;
+  /** Opens another session from an in-conversation link (e.g. a fork's origin). */
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+  /** Signals when this mounted conversation surface has loaded durable history. */
+  onConversationPrepared?: () => void;
+  /** Signals a terminal failure while preparing this conversation surface. */
+  onConversationPrepareError?: () => void;
+}
+
+function SpinningLoaderIcon({ className }: { className?: string }) {
+  return <Spinner className={className} />;
+}
+
+const EMPTY_CHAT_STREAM_EMPTY_STATE = <></>;
+
+export type SessionChatToolbar = {
+  container: HTMLElement | null;
+  className?: string;
+  endSlot?: React.ReactNode;
+  actions: Pick<
+    SessionChatInterfaceProps,
+    | 'onArchiveSession'
+    | 'onRestoreSession'
+    | 'onDeleteSession'
+    | 'onOpenSearch'
+    | 'onCopyConversationHistory'
+    | 'onRequestRename'
+    | 'onForkSession'
+    | 'forkWorktreeAvailability'
+    | 'onForkWorktreeMenuOpen'
+    | 'forkingAssistantMessageId'
+    | 'sharing'
+    | 'onShareWithTeam'
+    | 'onShareAsImage'
+  >;
+};
+
+export type SessionChatInterfaceHandle = {
+  addDocumentSelection: (selection: DocumentSelection) => boolean;
+  focusInput: () => void;
+  addCommentReference: (reference: CommentReferencePayload) => boolean;
+  toggleCommentReference: (reference: CommentReferencePayload) => boolean;
+  addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
+  toggleVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
+  /**
+   * Adds files to the composer as attachments, the way a drop does. It never
+   * sends; false when the composer is not mounted to take them.
+   */
+  addAttachmentFiles: (files: File[]) => boolean;
+  copyConversationHistory: () => Promise<void>;
+  /** Plain-text conversation snapshot for the share-as-image card; null while
+   * durable history has not loaded. */
+  getShareImageData: () => Promise<{ messages: ConversationMessage[]; agentName?: string } | null>;
+  startShareImageSelection: (
+    messages: ConversationMessage[],
+    onConfirm: (messages: ConversationMessage[]) => void
+  ) => void;
+  /** Drops the share selection and restores the composer. Confirming does not:
+   *  the preview can be reopened against the same selection, so only finishing
+   *  the share or an explicit Cancel ends it. */
+  cancelShareImageSelection: () => void;
+  openSearch: () => void;
+  getLastAssistantTurnId: () => string | null;
+  insertSessionMention: (
+    sessionId: string,
+    options?: { at?: number; replaceEnd?: number }
+  ) => boolean;
+};
+
+export type DispatchInputBlocksOptions = {
+  attachments?: SessionAttachmentDraft[];
+  forceQueue?: boolean;
+  forceDirect?: boolean;
+  /** Swaps the configured busy-send behavior (queue <-> steer) for this send. */
+  invertSubmitBehavior?: boolean;
+  modeIdOverride?: string | null;
+  modelIdOverride?: string | null;
+  configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
+  /** Role identity frozen beside this Turn's run config; null is explicit None. */
+  agentRole?: SessionTurnAgentRoleSelection;
+  /** The MCP selection captured when the user pressed send. */
+  mcpServerIds?: readonly McpServerId[];
+};
+
+function buildEditedMessageQueueItem(
+  item: MessageQueueItem,
+  task: string,
+  imageOnlyLabel: string
+): MessageQueueItem {
+  const nextTask = task.trim();
+  const inputBlocks = normalizeSessionInputBlocks(
+    item.acpSessionConfig?.inputBlocks,
+    item.acpSessionConfig?.prompt ?? item.task
+  );
+  const nonTextInputBlocks: SessionInputBlock[] = inputBlocks.filter(
+    (block) => block.type !== 'text'
+  );
+  const nextInputBlocks: SessionInputBlock[] = nextTask
+    ? [{ type: 'text', text: nextTask }, ...nonTextInputBlocks]
+    : nonTextInputBlocks;
+
+  if (!item.acpSessionConfig) {
+    return {
+      ...item,
+      task: nextTask || imageOnlyLabel,
+      isEditing: false,
+      editingStartedAt: undefined,
+    };
+  }
+
+  return {
+    ...item,
+    task: nextTask || imageOnlyLabel,
+    isEditing: false,
+    editingStartedAt: undefined,
+    acpSessionConfig: {
+      ...item.acpSessionConfig,
+      prompt: nextTask,
+      inputBlocks: nextInputBlocks.length > 0 ? nextInputBlocks : undefined,
+    },
+  };
+}
+
+/**
+ * Session chat interface component
+ * Only loads the active session document; allows switching history from the header.
+ */
+export const SessionChatInterface = memo(
+  forwardRef<SessionChatInterfaceHandle, SessionChatInterfaceProps>(function SessionChatInterface(
+    {
+      session,
+      workspaceSession,
+      className,
+      hideHeader = false,
+      toolbar,
+      onFileDiffClick,
+      onFilePathClick,
+      onOpenHtmlFile,
+      messageFileDiffEntriesByTurn,
+      headerActionsSlot,
+      headerEndSlot,
+      headerStartSlot,
+      titleSyncing,
+      subHeader,
+      hideMessageArea = false,
+      syncEnabled = !hideMessageArea,
+      isVisible = true,
+      claimNavigationFocus,
+      isExternalHistoryRefreshing = false,
+      externalHistoryProviderLabel,
+      onNavigateToComment,
+      onCommentReferencesChange,
+      onVisualAnnotationReferencesChange,
+      onVisualAnnotationReferencesSubmitted,
+      isChildTab = false,
+      onArchiveSession,
+      onRestoreSession,
+      onDeleteSession,
+      onOpenSearch: onOpenSearchExternal,
+      onCopyConversationHistory: onCopyConversationHistoryExternal,
+      onRequestRename,
+      onForkSession: onForkSessionExternal,
+      sharing,
+      onShareWithTeam,
+      onShareAsImage,
+      onOpenPrTab,
+      browserActionSession,
+      onOpenBrowser,
+      onOpenIosSimulator,
+      onOpenExistingBrowser,
+      headerVariant = 'page',
+      paintSessionMentionOverlay = true,
+      changesDiffStat,
+      onOpenAllChanges,
+      onForkLastAssistant,
+      forkWorktreeAvailability = 'hidden',
+      onForkWorktreeMenuOpen,
+      forkingAssistantMessageId,
+      onNavigateSession,
+      onConversationPrepared,
+      onConversationPrepareError,
+    },
+    ref
+  ) {
+    /* Mount/unmount into the crash-report render trace. The 0.89.x #185 crash
+       ends in this component's mount layout effects — a LAYOUT effect (passive
+       ones may never flush inside the crashing cascade) is what proves whether
+       the loop is remounting this surface or lives elsewhere. */
+    useLayoutEffect(() => {
+      recordSessionRenderTrace(`surface mount ${shortTraceId(session.id)}`);
+      return () => {
+        recordSessionRenderTrace(`surface unmount ${shortTraceId(session.id)}`);
+      };
+    }, [session.id]);
+    const { t, i18n } = useTranslation();
+    const preparingWindow = useAtomValue(windowPreparationAtom);
+    const isMobile = useIsMobile();
+    const isNativeApp = isNativeAppShell();
+    const hidesBillingUi = isMobile || isNativeApp;
+    const isElectronFullscreen = useElectronFullscreen();
+    const resolvedTheme = useResolvedTheme();
+    const isDark = resolvedTheme === 'dark';
+    const postHog = usePostHog();
+    const localeObj = i18n.language?.startsWith('zh') ? zhCN : enUS;
+    const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+    const publicSharingAvailable = useAppCapability('teamSharing');
+    // One owner for the static-share editor, because both the header control
+    // and the "…" menu open the same one.
+    const publicShareWorkspaceId = publicSharingAvailable && workspaceId ? workspaceId : undefined;
+    // Keyed by session id, not a boolean: a tab that switches underneath an
+    // open editor must not retarget it at the newly shown conversation.
+    const [publicShareSessionId, setPublicShareSessionId] = useState<string | null>(null);
+    const publicShareStatus = useSessionShareStatus(publicShareWorkspaceId ?? null, session.id);
+    const currentUser = useAtomValue(userAtom);
+    const { openSettings } = useOpenSettings();
+    const billingEntitlement = useCloudQuery(
+      cloudOperations.billing.getWorkspaceBillingEntitlement,
+      workspaceId ? { workspaceId } : 'skip'
+    );
+    const conversationFontSize = useAtomValue(conversationFontSizeAtom);
+    const analyticsSessionProject = session.project;
+    const analyticsSessionProjectKind = analyticsSessionProject?.kind ?? null;
+    const analyticsSessionProjectRepoFullName =
+      analyticsSessionProject?.kind === 'github' ? analyticsSessionProject.repoFullName : null;
+    const analyticsSessionProjectGithubRepoFullName =
+      analyticsSessionProject?.kind === 'local'
+        ? (analyticsSessionProject.githubRepoFullName ?? null)
+        : null;
+    const analyticsSessionProjectLocalProjectId =
+      analyticsSessionProject?.kind === 'local'
+        ? (analyticsSessionProject.localProjectId ?? null)
+        : null;
+    const sessionAnalyticsProject = useMemo(
+      () =>
+        getSessionAnalyticsProject({
+          kind: analyticsSessionProjectKind,
+          repoFullName: analyticsSessionProjectRepoFullName,
+          githubRepoFullName: analyticsSessionProjectGithubRepoFullName,
+          localProjectId: analyticsSessionProjectLocalProjectId,
+          sessionRepoFullName: session.repoFullName,
+        }),
+      [
+        analyticsSessionProjectGithubRepoFullName,
+        analyticsSessionProjectKind,
+        analyticsSessionProjectLocalProjectId,
+        analyticsSessionProjectRepoFullName,
+        session.repoFullName,
+      ]
+    );
+    const sessionAnalyticsProperties = useMemo(
+      () => ({
+        session_id: session.id,
+        workspace_id: workspaceId ?? null,
+        machine_id: session.machineId,
+        agent_config_id: session.agentConfigId ?? null,
+        cli_type: session.cliType,
+        agent_type: session.agentType,
+        is_mobile: isMobile,
+        is_child_session: isChildTab || Boolean(session.parentSessionId),
+        parent_session_id: session.parentSessionId ?? null,
+        ...sessionAnalyticsProject,
+      }),
+      [
+        isChildTab,
+        isMobile,
+        session.agentConfigId,
+        session.agentType,
+        session.cliType,
+        session.id,
+        session.machineId,
+        session.parentSessionId,
+        sessionAnalyticsProject,
+        workspaceId,
+      ]
+    );
+    const captureSessionEvent = useCallback(
+      (event: string, properties?: Record<string, unknown>) => {
+        capturePostHogEvent(postHog, event, {
+          ...sessionAnalyticsProperties,
+          ...properties,
+        });
+      },
+      [postHog, sessionAnalyticsProperties]
+    );
+
+    const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+    const localMachineId = useAtomValue(localMachineIdAtom);
+    const localHomeDir = useAtomValue(localHomeDirAtom);
+    const liveSessionPresence = useAtomValue(sessionLivePresenceAtomFamily(session.id));
+    const liveSessionStatus = liveSessionPresence?.status ?? null;
+    const isLocalSession = !!localMachineId && session.machineId === localMachineId;
+    // Session-scoped UI state below stores the session it belongs to and is read
+    // only for that session: this instance can outlive a switch (the desktop
+    // toolbar is not keyed), and a late async write must not reach the next one.
+    const [pendingRemoteHtmlFile, setPendingRemoteHtmlFile] = useState<{
+      sessionId: SessionId;
+      fileName: string;
+    } | null>(null);
+    const pendingRemoteHtmlFileName =
+      pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
+    // Set by the confirm action so the dialog's close does not also count as a deny.
+    const remotePortAllowedRef = useRef(false);
+    const {
+      doc: sessionDoc,
+      history: conversationView,
+      addHistory: addSessionHistory,
+      pushMessageQueue,
+      removeMessageQueueItem,
+      updateMessageQueueItem,
+      reorderMessageQueueItem,
+      updateHistoryEntry,
+      waitUntilSynced,
+      ready: sessionDocReady,
+      synced: sessionDocSynced,
+      syncState: sessionDocSyncState,
+    } = useSessionDoc(session.id, {
+      enabled: !hideMessageArea,
+      syncEnabled: !hideMessageArea && syncEnabled,
+    });
+    // History is read through the conversation view: the hydrated tail (which
+    // always reaches the latest user turn) for every "latest turn" reader, the
+    // index for counts and timing, and the per-turn fact table for the few
+    // readers that need something from anywhere in the conversation.
+    const conversationVersion = useConversationVersion(conversationView);
+    const {
+      turns: sessionTailHistory,
+      availableTurns: availableSessionTailHistory,
+      from: sessionTailFrom,
+    } = useConversationTail(conversationView, { extendToLastUserTurn: true });
+    const conversationConfigSources = useMemo(
+      () =>
+        conversationView ? collectConversationConfigSources(conversationView, sessionTailFrom) : [],
+      // `conversationVersion` is the change signal for the view's contents.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [conversationVersion, conversationView, sessionTailFrom]
+    );
+    const durableConversationConfig = useMemo(
+      () => resolveSessionConversationConfig(conversationConfigSources, sessionDoc?.mq ?? []),
+      [conversationConfigSources, sessionDoc?.mq]
+    );
+    const durableConversationSourceFence = useMemo(
+      () => resolveSessionConversationSourceFence(conversationConfigSources, sessionDoc?.mq ?? []),
+      [conversationConfigSources, sessionDoc?.mq]
+    );
+    const {
+      config: sessionConversationConfig,
+      sourceFence: sessionConversationSourceFence,
+      hasPendingConfig,
+    } = useSessionPendingConfig({
+      sessionId: session.id,
+      pendingSends: runtime?.pendingSends,
+      history: conversationView,
+      config: durableConversationConfig,
+      sourceFence: durableConversationSourceFence,
+      documentReady: sessionDocReady,
+    });
+    const sessionRuntimeConfig = useMemo(
+      () =>
+        resolveSessionAcpRuntimeConfig(
+          sessionTailHistory,
+          sessionDoc?.mq ?? [],
+          sessionDoc?.acpRuntimeConfig
+        ),
+      [sessionDoc?.acpRuntimeConfig, sessionTailHistory, sessionDoc?.mq]
+    );
+    // A local send and its history/queue row share one fence, so landing the
+    // send cannot consume edits made for the next draft during its upload.
+    const sessionConversationConfigRevision = `${session.id}:${
+      sessionConversationSourceFence.currentTurnKey ?? ''
+    }`;
+    const sessionRunConfigTargetKey = getSessionRunConfigDraftTargetKey(session);
+    const sessionConfigPreferences = useMemo(
+      () => ({
+        modeId: sessionConversationConfig.modeId,
+        modelId: sessionConversationConfig.modelId,
+        configOptionValues: sessionConversationConfig.configOptionValues,
+      }),
+      [
+        sessionConversationConfig.configOptionValues,
+        sessionConversationConfig.modeId,
+        sessionConversationConfig.modelId,
+      ]
+    );
+    /* User edits are the only stored selection state, scoped to this session;
+       effective values derive per render. The UNVALIDATED candidates feed the
+       capability lookup so the catalog can depend on the selection (Codex
+       reasoning tiers, provisional menu enrichment) without feeding back into
+       the values it validates — the #185 reconcile loop is unrepresentable. */
+    const {
+      selection: sessionConfigSelection,
+      candidates: sessionConfigCandidates,
+      hasUserEdits: sessionRunConfigHasUserEdits,
+      selectMode: handleModeChange,
+      selectModel: handleModelChange,
+      selectConfigOption: handleConfigOptionChange,
+      captureForSend: captureRunConfigForSend,
+    } = useAcpSessionConfigSelectionState({
+      enabled: !hideMessageArea && (sessionDocReady || hasPendingConfig),
+      targetKey: sessionRunConfigTargetKey,
+      preferenceRevision: sessionConversationConfigRevision,
+      preferences: sessionConfigPreferences,
+      runtimePreferences: hasPendingConfig ? null : sessionRuntimeConfig,
+      preserveUnsentUserEdits: true,
+      draftScope:
+        runtime?.accountId && runtime.workspaceId
+          ? {
+              accountId: runtime.accountId,
+              workspaceId: runtime.workspaceId,
+              sessionId: session.id,
+              targetKey: sessionRunConfigTargetKey,
+            }
+          : undefined,
+    });
+    const {
+      availableCommands,
+      capabilityAuthority,
+      configOptionSelectors,
+      defaultModeId,
+      machineFlockRows,
+      modeOptions,
+      modelOptions,
+      selectorOptions,
+      sessionMachine,
+    } = useSessionAcpSelectorContext({
+      machineId: session.machineId,
+      configId: session.agentConfigId,
+      cliType: session.cliType,
+      agentType: session.agentType,
+      selectedModeId: sessionConfigCandidates.modeId,
+      selectedModelId: sessionConfigCandidates.modelId,
+      configOptionValues: sessionConfigCandidates.configOptionValues,
+    });
+    const steerCapability = session.agentConfigId
+      ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)]
+      : undefined;
+    const nativeSteerAvailable = shouldRequestNativeQueueSteer(
+      capabilityAuthority,
+      steerCapability
+    );
+    const { selectedModeId, selectedModelId, configOptionValues } =
+      useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
+        cliType: session.cliType,
+        agentType: session.agentType,
+      });
+    const machineDotlodyPath = useMemo(
+      () => resolveMachineDotlodyPath(machineFlockRows, isLocalSession ? localHomeDir : null),
+      [isLocalSession, localHomeDir, machineFlockRows]
+    );
+    const sessionMachineLocalProjects = useMemo(
+      () => ({
+        ...(sessionMachine?.localProjects ?? {}),
+        ...getMachineFlockLocalProjects(machineFlockRows),
+      }),
+      [machineFlockRows, sessionMachine?.localProjects]
+    );
+    // Two distinct machine states, previously conflated:
+    // - removed: machine meta no longer exists (deleted from the workspace).
+    //   Blocks sending. Gated on doc-meta cache readiness so a cold start
+    //   never mistakes "meta not loaded yet" for "machine gone".
+    // - offline: presence heartbeat missing. Informational only — the turn is
+    //   written durably and runs when the machine reconnects.
+    const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
+    const isMachineRemoved = !sessionMachine && docMetaCacheReady;
+    const sessionMachineOnlineStatus = useMachineOnlineStatus(session.machineId);
+    const browserOnline = useAtomValue(browserOnlineAtom);
+    const externalHistorySyncLabel = isExternalHistoryRefreshing
+      ? t('sessions.externalHistorySyncing', {
+          defaultValue: 'Syncing {{provider}} history',
+          provider: externalHistoryProviderLabel ?? 'external',
+        })
+      : undefined;
+    // Resolve local project metadata for header display
+    const resolvedLocalProjectMeta = useMemo(() => {
+      const proj = session.project as { kind?: string; localProjectId?: string } | undefined;
+      if (proj?.kind !== 'local' || !proj.localProjectId) return null;
+      return sessionMachineLocalProjects[proj.localProjectId as LocalProjectId] ?? null;
+    }, [session.project, sessionMachineLocalProjects]);
+    const sessionWorkspacePath = useMemo(() => {
+      return resolveSessionWorkspacePath({
+        sessionId: session.id,
+        ownerSessionId: session.parentSessionId,
+        isWorktree: session.isWorktree,
+        dotlodyPath: machineDotlodyPath,
+        localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
+        repoFullName: resolveProjectGitHubRepo(session.project) ?? session.repoFullName,
+        legacyWorkspacePath: sessionMachine?.workspacePaths?.[session.id],
+      });
+    }, [
+      machineDotlodyPath,
+      resolvedLocalProjectMeta?.rootPath,
+      session.id,
+      session.isWorktree,
+      session.parentSessionId,
+      session.project,
+      session.repoFullName,
+      sessionMachine,
+    ]);
+    const agentConfigs = useAtomValue(getAllAgentConfigAtom);
+    const sessionAgentConfig = useMemo(
+      () => agentConfigs.find((config) => config.id === session.agentConfigId),
+      [agentConfigs, session.agentConfigId]
+    );
+    // Same guard as the rate limits below: wait for the config to resolve, then
+    // judge on the full provider identity. `cliType`/`agentType` alone would let
+    // a Codex-compatible provider behind a custom key show OpenAI's forecast.
+    const showCodexResetForecast =
+      (!session.agentConfigId || !!sessionAgentConfig) &&
+      canShowCodexResetForecast({
+        cliType: session.cliType,
+        agentType: session.agentType,
+        config: sessionAgentConfig,
+      });
+    const sessionRateLimits =
+      (!session.agentConfigId || sessionAgentConfig) &&
+      canShowSubscriptionRateLimits({
+        cliType: session.cliType,
+        agentType: session.agentType,
+        config: sessionAgentConfig,
+        capability: session.agentConfigId
+          ? sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits
+          : undefined,
+      })
+        ? sessionMachine?.raceLimits
+        : undefined;
+    const sessionDividerLabel = useMemo(() => {
+      if (!session) return '';
+      return formatSessionDate(session.createdAt, localeObj) || session.id;
+    }, [session, localeObj]);
+
+    const {
+      sourceSessionId: prSessionId,
+      repoFullName,
+      latestPr,
+      latestPrState,
+      canShowGitHubActions,
+      hasExistingPr,
+      workspaceDirty,
+      workspaceUnpushed,
+      hasChanges,
+    } = useMemo(
+      () => getSessionGitHubState(session, workspaceSession),
+      [session, workspaceSession]
+    );
+    const hasHostedGitHub = usePlatformCapability('githubIntegration');
+    const latestPrNumber = getPullRequestNumber(latestPr);
+    const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
+    // Stable identity: it is the PrLinkProvider value over the whole
+    // conversation, and a new function per render re-propagated that context
+    // through every row. It reads the latest PR when called.
+    const openLatestPr = useStableCallback(() => {
+      if (!latestPr) return;
+      if (hasHostedGitHub && onOpenPrTab && latestPrRepoFullName && latestPrNumber) {
+        onOpenPrTab({
+          prNumber: latestPrNumber,
+          repoFullName: latestPrRepoFullName,
+          headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+        });
+        return;
+      }
+      void openExternalUrl(latestPr.url);
+    });
+    const prLinkHandler = latestPr ? openLatestPr : undefined;
+    const preferredMergeMethod = usePreferredPrMergeMethod();
+    const activePrDetails = useGitHubPrDetails({
+      sessionId: prSessionId,
+      workspaceId,
+      repoFullName: latestPrRepoFullName,
+      prNumber: latestPrNumber,
+      headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+      enabled: hasHostedGitHub && canShowGitHubActions && hasExistingPr,
+    });
+    const {
+      data: activePrData,
+      state: activePrState,
+      refreshCheckRuns: refreshActivePrCheckRuns,
+      mergePullRequest: mergeActivePullRequest,
+      isMerging: isActivePrMerging,
+      markReadyForReview: markActivePrReadyForReview,
+      isMarkingReady: isActivePrMarkingReady,
+    } = activePrDetails;
+    const [prActionPendingSessionId, setPrActionPendingSessionId] = useState<SessionId | null>(
+      null
+    );
+    const isPrActionPending = prActionPendingSessionId === session.id;
+    // Shared with the PR-tab "Resolve conflicts" button through
+    // `resolveConflictsActionAtomFamily`; both surfaces block re-clicks + show
+    // loading off this one flag while the prompt dispatch is in flight.
+    const [resolvingConflictsSessionId, setResolvingConflictsSessionId] =
+      useState<SessionId | null>(null);
+    const isResolvingConflicts = resolvingConflictsSessionId === session.id;
+    const repositories = useCloudQuery(
+      cloudOperations.github.getWorkspaceRepositories,
+      workspaceId ? { workspaceId } : 'skip'
+    );
+    const isRepoPublic = useMemo(() => {
+      if (!repoFullName || !repositories) return undefined;
+      const repo = repositories.find((r) => r.fullName === repoFullName);
+      return repo ? !repo.private : undefined;
+    }, [repoFullName, repositories]);
+
+    const { knownItems: knownIssuePrItems } = useKnownIssuePrItems(repoFullName, isRepoPublic);
+
+    type InputActionState = 'ready' | 'dispatching';
+    const [inputActionState, setInputActionState] = useState<InputActionState>('ready');
+    const directDispatchInFlightRef = useRef(false);
+    const previousStatusTypeRef = useRef<SessionStatus['type'] | undefined>(session.status?.type);
+    const pendingUserInterruptRef = useRef(false);
+    const steeringQueueItemIdsRef = useRef(new Set<string>());
+    // requestId -> { shownAtMs, requestKind, toolKind }. Tracks permission
+    // requests already observed so the diff effect emits shown/responded exactly
+    // once per request. shownAtMs uses performance.now() (local-only wait timing).
+    const permissionRequestStateRef = useRef<
+      Map<
+        string,
+        {
+          shownAtMs: number;
+          requestKind: 'ask_user_question' | 'tool_permission';
+          toolKind: ToolKind | null;
+          responded: boolean;
+        }
+      >
+    >(new Map());
+    const isArchivedSession = session.isArchived === true;
+    const editSkillAgent = useMemo(
+      () =>
+        !isArchivedSession && session.cliType && session.agentType
+          ? {
+              cliType: session.cliType,
+              agentType: session.agentType,
+              machineId: session.machineId,
+            }
+          : undefined,
+      [isArchivedSession, session.agentType, session.cliType, session.machineId]
+    );
+    const editMentionContext = useMemo<UserMessageEditMentionContext>(
+      () => ({
+        sessionSource: isArchivedSession
+          ? undefined
+          : {
+              session,
+              sessionLocalProjectRootPath: resolvedLocalProjectMeta?.rootPath ?? null,
+              isRepoPublic,
+            },
+        availableCommands,
+        skillAgent: editSkillAgent,
+      }),
+      [
+        availableCommands,
+        editSkillAgent,
+        isArchivedSession,
+        isRepoPublic,
+        resolvedLocalProjectMeta?.rootPath,
+        session,
+      ]
+    );
+    const [pendingGoalCommand, setPendingGoalCommand] = useState<{
+      threadId: string;
+      command: GoalCommand;
+    } | null>(null);
+    const chatStreamRef = useRef<SessionChatStreamHandle>(null);
+    const shareSelection = useMessageSelection(session.id);
+    const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
+    const searchInputRef = useRef<HTMLInputElement>(null);
+    const messageAreaRef = useRef<HTMLDivElement>(null);
+    const [outlineOverlayRoot, setOutlineOverlayRoot] = useState<HTMLDivElement | null>(null);
+    const suppressStickyAutoScrollRef = useRef(false);
+    const [isSearchOpen, setIsSearchOpen] = useState(false);
+    const [searchQuery, setSearchQuery] = useState('');
+    const deferredSearchQuery = useDeferredValue(searchQuery);
+    const [activeSearchResultIndex, setActiveSearchResultIndex] = useState(0);
+    const lastSearchAnalyticsKeyRef = useRef<string | null>(null);
+
+    const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
+    const {
+      markSessionRead,
+      requestSessionCancel,
+      requestSessionDispatch,
+      requestSessionGoal,
+      requestSessionSteer,
+      touchSessionActivity,
+      transferSessionOwner,
+    } = useSessionActions();
+    const [renameDialogTarget, setRenameDialogTarget] = useState<RenameSessionDialogTarget | null>(
+      null
+    );
+    const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
+    const [pendingOwner, setPendingOwner] = useState<{
+      sessionId: SessionId;
+      userId: string;
+    } | null>(null);
+    const pendingOwnerUserId = pendingOwner?.sessionId === session.id ? pendingOwner.userId : null;
+    const handleChangeOwner = useCallback(
+      async (nextUserId: string) => {
+        const target = { sessionId: session.id, userId: nextUserId };
+        setPendingOwner(target);
+        try {
+          await transferSessionOwner(session.id, nextUserId);
+          const name =
+            workspaceMembers.find((member) => member.userId === nextUserId)?.name ?? nextUserId;
+          toast.success(t('sessions.owner.changed', 'Session owner is now {{name}}', { name }));
+        } catch (error) {
+          console.error('Failed to transfer session owner', error);
+          toast.error(t('sessions.owner.changeFailed', 'Could not change the session owner'));
+        } finally {
+          setPendingOwner((current) => (current === target ? null : current));
+        }
+      },
+      [session.id, t, transferSessionOwner, workspaceMembers]
+    );
+    const ownerMenuState = useMemo<SessionOwnerMenuState | undefined>(
+      () =>
+        isMultiMember
+          ? {
+              members: workspaceMembers,
+              ownerUserId: session.userId,
+              onChangeOwner: handleChangeOwner,
+              pendingUserId: pendingOwnerUserId,
+            }
+          : undefined,
+      [handleChangeOwner, isMultiMember, pendingOwnerUserId, session.userId, workspaceMembers]
+    );
+    const [sendingMessageIds, setSendingMessageIds] = useState<ReadonlySet<string>>(new Set());
+    const [dismissedProposedPlanDecisionKeys, setDismissedProposedPlanDecisionKeys] = useState<
+      ReadonlySet<string>
+    >(new Set());
+    const [pendingProposedPlanDecisionKey, setPendingProposedPlanDecisionKey] = useState<
+      string | null
+    >(null);
+    const pendingProposedPlanDecisionKeyRef = useRef<string | null>(null);
+    // Reset per-session transient UI state on session change.
+    useEffect(() => {
+      setSendingMessageIds(new Set());
+      setDismissedProposedPlanDecisionKeys(new Set());
+      setPendingProposedPlanDecisionKey(null);
+      pendingProposedPlanDecisionKeyRef.current = null;
+    }, [session.id]);
+
+    const trackMessageSend = useCallback(
+      (messageId: string) => {
+        setSendingMessageIds((prev) => new Set(prev).add(messageId));
+        waitUntilSynced()
+          .then(() => {
+            setSendingMessageIds((prev) => {
+              const next = new Set(prev);
+              next.delete(messageId);
+              return next;
+            });
+          })
+          .catch(() => {
+            // On error, remove from sending set — transport will retry automatically
+            setSendingMessageIds((prev) => {
+              const next = new Set(prev);
+              next.delete(messageId);
+              return next;
+            });
+          });
+      },
+      [waitUntilSynced]
+    );
+
+    const sessionHistoryLength = conversationView?.turnCount ?? 0;
+    const conversationPreparationSignalRef = useRef<SessionConversationPreparationState | null>(
+      null
+    );
+    useEffect(() => {
+      if (!onConversationPrepared && !onConversationPrepareError) {
+        conversationPreparationSignalRef.current = null;
+        return;
+      }
+      const preparationState = resolveSessionConversationPreparationState({
+        docReady: sessionDocReady,
+        historyLength: sessionHistoryLength,
+        syncState: sessionDocSyncState,
+      });
+      if (
+        preparationState === 'waiting' ||
+        conversationPreparationSignalRef.current === preparationState
+      ) {
+        return;
+      }
+      conversationPreparationSignalRef.current = preparationState;
+      if (preparationState === 'ready') {
+        onConversationPrepared?.();
+        return;
+      }
+      onConversationPrepareError?.();
+    }, [
+      onConversationPrepareError,
+      onConversationPrepared,
+      sessionDocReady,
+      sessionDocSyncState,
+      sessionHistoryLength,
+    ]);
+    const isEmptyConversation = useMemo(() => {
+      if (!sessionDocReady) return false;
+      return sessionHistoryLength === 0;
+    }, [sessionHistoryLength, sessionDocReady]);
+
+    const shouldShowTitleLoading = isEmptyConversation && !sessionDocSynced;
+    // The header spinner only means "actively catching up". Degraded states
+    // (disconnected/error) escalate to the status strip instead of spinning
+    // forever, and a ~400ms delay keeps routine session switches flicker-free.
+    const shouldShowTitleSyncing =
+      !isEmptyConversation && sessionDocReady && isSyncingRoomSyncState(sessionDocSyncState);
+    const effectiveTitleSyncing = useDelayedFlag(
+      titleSyncing ?? shouldShowTitleSyncing,
+      TITLE_SYNCING_INDICATOR_DELAY_MS
+    );
+
+    // How current the shown conversation is: a skeleton while nothing is cached,
+    // "Updating" in the info bar while a cached copy catches up. "Caught up"
+    // is sticky per open, so later sync blips (live output) stay quiet.
+    const contentCaughtUpRef = useRef({ sessionId: session.id, caughtUp: false });
+    if (contentCaughtUpRef.current.sessionId !== session.id) {
+      contentCaughtUpRef.current = { sessionId: session.id, caughtUp: false };
+    }
+    if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
+    const contentSyncState = useDisplayedContentSyncState(
+      resolveSessionContentSyncState({
+        docReady: sessionDocReady,
+        historyLength: sessionHistoryLength,
+        syncState: sessionDocSyncState,
+        hasCaughtUp: contentCaughtUpRef.current.caughtUp,
+        knownToHaveMessages: session.lastMessageAt != null,
+      })
+    );
+
+    const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
+      existingSession: true,
+      disabled: isArchivedSession,
+      scopeKey: session.id,
+    });
+    const executionTurnConfigOverrides = useMemo(
+      () =>
+        buildExecutionTurnConfigOverrides({
+          selectedModeId,
+          defaultModeId,
+          modeOptions,
+          configOptionSelectors,
+          configOptionValues,
+        }),
+      [configOptionSelectors, configOptionValues, defaultModeId, modeOptions, selectedModeId]
+    );
+
+    // Session status strip above the composer: one priority-ordered slot for
+    // "will my message run?" (self offline > machine removed > machine offline).
+    const statusStripState = useMemo(
+      () =>
+        resolveSessionStatusStripState({
+          browserOnline,
+          machineRemoved: isMachineRemoved,
+          machineOnlineStatus: sessionMachineOnlineStatus,
+          machineName: sessionMachine?.name ?? null,
+        }),
+      [browserOnline, isMachineRemoved, sessionMachineOnlineStatus, sessionMachine?.name]
+    );
+
+    // Keyboard cyclers (⇧Tab mode + rebindable model / thinking). The agent provider is
+    // fixed once a session exists, so it isn't cyclable here (only on the chat landing).
+    const thinkEffortSelector = useMemo(
+      () =>
+        configOptionSelectors.find(
+          (selector): selector is AcpSelectConfigOptionSelector =>
+            selector.type === 'select' && isThoughtLevelSelector(selector)
+        ),
+      [configOptionSelectors]
+    );
+    const thinkEffortCurrent = thinkEffortSelector
+      ? configOptionValues[thinkEffortSelector.configId]
+      : undefined;
+    useComposerCycleCommands({
+      // Session detail keeps its toolbar and inactive tabs mounted. Only the active
+      // conversation may own these duplicate command ids.
+      enabled: !hideMessageArea && syncEnabled,
+      mode: hideMessageArea
+        ? null
+        : {
+            values: modeOptions.map((option) => option.value),
+            current: selectedModeId,
+            onSelect: handleModeChange,
+          },
+      model: hideMessageArea
+        ? null
+        : {
+            values: modelOptions.map((option) => option.value),
+            current: selectedModelId,
+            onSelect: handleModelChange,
+          },
+      thinkEffort:
+        !hideMessageArea && thinkEffortSelector
+          ? {
+              values: thinkEffortSelector.options.map((option) => option.value),
+              current:
+                typeof thinkEffortCurrent === 'string'
+                  ? thinkEffortCurrent
+                  : thinkEffortSelector.currentValue,
+              onSelect: (value) => handleConfigOptionChange(thinkEffortSelector.configId, value),
+            }
+          : null,
+      provider: null,
+    });
+
+    const initStatusLabel = useMemo<string | null>(() => {
+      const heartbeatStepMs = 20_000;
+      const heartbeatWindowMs = 120_000;
+      const heartbeatBucketCount = 6;
+
+      const createdAtMs = Date.parse(session.createdAt);
+      const fallbackElapsedMs = Number.isFinite(createdAtMs)
+        ? Math.max(0, Date.now() - createdAtMs)
+        : 0;
+      const elapsedMs = fallbackElapsedMs;
+      const isSlow = elapsedMs >= heartbeatWindowMs;
+      const bucket = Math.min(
+        heartbeatBucketCount - 1,
+        Math.max(0, Math.floor(elapsedMs / heartbeatStepMs))
+      );
+      const variantKey = isSlow ? 'slow' : (`h${bucket}` as const);
+
+      const tHeartbeat = (baseKey: string, vars?: Record<string, unknown>) =>
+        String(
+          (t as unknown as (key: string, options?: Record<string, unknown>) => string)(
+            `${baseKey}.${variantKey}`,
+            vars
+          )
+        );
+
+      if (liveSessionStatus == null) {
+        return null;
+      }
+
+      switch (liveSessionStatus.type) {
+        case 'initializing': {
+          const stage = liveSessionStatus.stage;
+          switch (stage) {
+            case 'git-clone':
+              return tHeartbeat('sessions.statusIndicator.gitClone', {
+                repo: '',
+              });
+            case 'managed-runtime':
+              return (
+                liveSessionStatus.detail ??
+                t('sessions.statusIndicator.managedRuntime', 'Preparing agent runtime')
+              );
+            case 'acp':
+              return tHeartbeat('sessions.statusIndicator.acpInitialize', {
+                agent: 'ACP',
+              });
+            case 'resuming':
+              return t('sessions.statusIndicator.resuming');
+            default:
+              return tHeartbeat('sessions.statusIndicator.created');
+          }
+        }
+        case 'running':
+        case 'requestPermission':
+          return null;
+      }
+      return null;
+    }, [liveSessionStatus, session.createdAt, t]);
+
+    /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
+    const sessionHistory = sessionTailHistory;
+    const turnFacts = useSessionTurnFacts(conversationView);
+    const conversationIndexRows = useConversationIndexRows(conversationView, {
+      includeSummary: false,
+    });
+    // Read the same index-only result as the stream; no child effect/state mirror.
+    const lastCompletedAssistantMessageId = useMemo(
+      () =>
+        conversationView
+          ? resolveLastAssistantTurnIds(conversationView).lastCompletedAssistantMessageId
+          : null,
+      // `conversationVersion` is the change signal for index facts, including completion.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [conversationView, conversationVersion]
+    );
+    const handleForkFromMenu = useCallback(
+      (destination?: SessionForkDestination) => {
+        if (onForkSessionExternal) {
+          void onForkSessionExternal(destination);
+          return;
+        }
+        if (lastCompletedAssistantMessageId && onForkLastAssistant) {
+          onForkLastAssistant(lastCompletedAssistantMessageId, destination);
+        }
+      },
+      [lastCompletedAssistantMessageId, onForkLastAssistant, onForkSessionExternal]
+    );
+    const canForkFromMenu = Boolean(
+      onForkSessionExternal || (lastCompletedAssistantMessageId && onForkLastAssistant)
+    );
+    const isContextCompacting = useMemo(
+      () => isSessionContextCompacting(sessionHistory),
+      [sessionHistory]
+    );
+    // Pending scheduled tasks (cron / wakeup) are derived on the fly from the
+    // Cron*/ScheduleWakeup tool_call items already in history — nothing extra is
+    // persisted. Serialize to a key so the input area only re-renders when the
+    // derived set actually changes (not on every streaming token).
+    const scheduledTasksKey = useMemo(
+      () =>
+        JSON.stringify(
+          collectPendingScheduledTasksFromHistory(schedulingEntriesFromFacts(turnFacts.ordered))
+        ),
+      [turnFacts.ordered]
+    );
+    const pendingScheduledTasks = useMemo(
+      () => JSON.parse(scheduledTasksKey) as PendingScheduledTask[],
+      [scheduledTasksKey]
+    );
+    const legacySession = session as SessionLegacyMetaFields;
+    const latestGoal = useMemo(() => {
+      const goalItem = latestGoalFromFacts(turnFacts.ordered);
+      return resolveVisibleSessionGoal(
+        goalItem ? [{ items: [goalItem] as never }] : [],
+        legacySession.latestGoal,
+        session.dismissedGoalThreadId
+      );
+    }, [legacySession.latestGoal, session.dismissedGoalThreadId, turnFacts.ordered]);
+    const isGoalActive = isSessionGoalActive(latestGoal);
+    // Goal control is an ACP extension, so the runtime's advertised actions
+    // decide which buttons exist. A runtime with no goal extension stays
+    // read-only rather than being guessed at from the agent's name.
+    const goalCapability = session.agentConfigId
+      ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)]
+      : undefined;
+    const goalCommands = useMemo(() => getSessionGoalCommands(goalCapability), [goalCapability]);
+    const canPauseGoal = goalCommands.includes('pause');
+
+    useEffect(() => {
+      if (!pendingGoalCommand) {
+        return;
+      }
+
+      if (pendingGoalCommand.command === 'clear') {
+        // Clear now lands as a 'cleared' status (not a delete), so treat either
+        // a missing goal, a thread switch, or the cleared status as success.
+        if (
+          !latestGoal ||
+          latestGoal.threadId !== pendingGoalCommand.threadId ||
+          isSessionGoalCleared(latestGoal)
+        ) {
+          setPendingGoalCommand(null);
+        }
+        return;
+      }
+
+      if (latestGoal?.threadId !== pendingGoalCommand.threadId) {
+        return;
+      }
+      if (pendingGoalCommand.command === 'pause' && latestGoal.status === 'paused') {
+        setPendingGoalCommand(null);
+        return;
+      }
+      if (pendingGoalCommand.command === 'resume' && latestGoal.status === 'active') {
+        setPendingGoalCommand(null);
+      }
+    }, [latestGoal, pendingGoalCommand]);
+
+    useEffect(() => {
+      if (!pendingGoalCommand) {
+        return undefined;
+      }
+      // The agent's own goal snapshot is the completion signal, and a queued
+      // action waits for a running turn to drain. Stop waiting eventually so a
+      // command that never lands cannot leave every goal button disabled.
+      const timer = setTimeout(() => {
+        setPendingGoalCommand((current) => (current === pendingGoalCommand ? null : current));
+      }, GOAL_COMMAND_PENDING_TIMEOUT_MS);
+      return () => clearTimeout(timer);
+    }, [pendingGoalCommand]);
+
+    const isSessionActive = liveSessionStatus != null;
+    // CLI-reported presence is the fact source for "working now". The only
+    // frontend-derived state is the dispatched-but-not-started window, read
+    // from the trailing pending user turn in history — never from meta
+    // dispatch pointers, which can be stale in this client.
+    //
+    // That optimism is time-bounded: it is anchored on the turn's own durable
+    // dispatch timestamp and expires after
+    // `UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS` if the CLI never publishes
+    // presence. Without the bound a crashed daemon / desynced dispatch left
+    // "Starting…" showing forever, reading as a stuck-busy agent. Anchoring on
+    // the durable timestamp (not mount time) makes a stalled turn report its
+    // full age immediately after a reload instead of restarting the clock.
+    const pendingDispatchAtMs = useMemo(
+      () => resolveUnstartedTrailingDispatchAtMs(sessionHistory),
+      [sessionHistory]
+    );
+    const [dispatchNowMs, setDispatchNowMs] = useState(() => getServerNow());
+    useEffect(() => {
+      if (pendingDispatchAtMs == null) return undefined;
+      const tick = () => setDispatchNowMs(getServerNow());
+      const remaining =
+        pendingDispatchAtMs + UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS - getServerNow();
+      if (remaining <= 0) {
+        tick();
+        return undefined;
+      }
+      const timer = setTimeout(tick, remaining);
+      return () => clearTimeout(timer);
+    }, [pendingDispatchAtMs]);
+    const hasPendingDispatch =
+      pendingDispatchAtMs != null &&
+      dispatchNowMs - pendingDispatchAtMs < UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS;
+    const isSessionWorking = isSessionActive || hasPendingDispatch;
+
+    useAppStoreReviewPrompt({
+      sessionId: session.id,
+      sessionOwnerId: session.userId,
+      currentUserId: currentUser?.id,
+      history: sessionHistory,
+      historyHydrated: sessionDocReady && sessionDocSynced,
+      sessionCompleted: session.status?.type === 'idle' && !isSessionWorking,
+      lastCompletedAssistantMessageId,
+    });
+
+    const runningActivity = useMemo<AgentActivity | null>(() => {
+      if (liveSessionStatus == null) {
+        return null;
+      }
+      const statusActivity = resolveActivityFromSessionStatus(liveSessionStatus);
+      if (statusActivity) {
+        return statusActivity;
+      }
+      return resolveActivityFromHistory(sessionHistory);
+    }, [liveSessionStatus, sessionHistory]);
+
+    const activeAssistantTurnId = useMemo(() => {
+      return resolveActiveAssistantTurnId(sessionHistory);
+    }, [sessionHistory]);
+    const messageQueue = useMemo(
+      () => (sessionDoc?.mq ?? []) as MessageQueueItem[],
+      [sessionDoc?.mq]
+    );
+    const hasPendingQueueRecords = useHasPendingQueueRecords(session.id, messageQueue);
+    const billableSessionTurnCount = useMemo(
+      () =>
+        (conversationView ? countUserTurns(conversationView) : 0) +
+        countPendingQueuedUserTurns(messageQueue),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [conversationVersion, conversationView, messageQueue]
+    );
+    const handleOpenBillingSettings = useCallback(() => {
+      captureSessionEvent('session/free_turn_limit_upgrade_clicked');
+      openSettings('billing');
+    }, [captureSessionEvent, openSettings]);
+    const freeSessionTurnNotice = useMemo(() => {
+      if (billingEntitlement?.effectivePlanTier !== 'free') {
+        return null;
+      }
+      const remaining = FREE_SESSION_TURN_LIMIT - billableSessionTurnCount;
+      if (remaining > FREE_SESSION_TURN_WARNING_REMAINING) {
+        return null;
+      }
+      return {
+        current: billableSessionTurnCount,
+        limit: FREE_SESSION_TURN_LIMIT,
+        onUpgrade: hidesBillingUi ? undefined : handleOpenBillingSettings,
+      };
+    }, [
+      billableSessionTurnCount,
+      billingEntitlement?.effectivePlanTier,
+      handleOpenBillingSettings,
+      hidesBillingUi,
+    ]);
+    const showTurnBlockToast = useCallback(
+      (kind: 'turn_limit' | 'checkout_pending', current: number, limit: number) => {
+        if (kind === 'checkout_pending') {
+          toast.error(
+            t(
+              hidesBillingUi
+                ? 'sessions.workspaceUnavailableMobileTitle'
+                : 'sessions.workspaceCheckoutPendingTitle'
+            ),
+            {
+              description: t(
+                hidesBillingUi
+                  ? 'sessions.workspaceUnavailableMobileDescription'
+                  : 'sessions.workspaceCheckoutPendingDescription'
+              ),
+            }
+          );
+          return;
+        }
+        toast.error(t('sessions.freeTurnLimitReachedTitle'), {
+          description: t('sessions.freeTurnLimitReachedDescription', { current, limit }),
+        });
+      },
+      [hidesBillingUi, t]
+    );
+
+    /**
+     * Synchronous, local-only send gate. Per the send hot-path invariant the
+     * local history write is the accept boundary, so this must never await
+     * the network. The reactive entitlement query selects the plan while the
+     * Flock document supplies the current turn count.
+     */
+    const guardNewBillableTurn = useCallback((): boolean => {
+      if (!workspaceId) {
+        toast.error(t('sessions.sendError'), {
+          description: t(
+            'sessions.billingWorkspaceUnavailable',
+            'Workspace billing state is not ready.'
+          ),
+        });
+        return false;
+      }
+      const admission = evaluateBillingQuota({
+        effectivePlanTier: billingEntitlement?.effectivePlanTier,
+        checkoutPending: billingEntitlement?.checkoutPending,
+        current: billableSessionTurnCount,
+        limit: FREE_SESSION_TURN_LIMIT,
+      });
+      if (!admission.allowed && admission.reason === 'checkout_pending') {
+        captureSessionEvent('session/input_blocked', {
+          reason: 'workspace_payment_required',
+          entrypoint: 'session_chat',
+        });
+        showTurnBlockToast('checkout_pending', 0, 0);
+        return false;
+      }
+      if (!admission.allowed) {
+        captureSessionEvent('session/input_blocked', {
+          reason: 'free_session_turn_limit_reached',
+          entrypoint: 'session_chat',
+          current_turn_count: admission.current,
+          turn_limit: admission.limit,
+        });
+        showTurnBlockToast('turn_limit', admission.current, admission.limit);
+        return false;
+      }
+      return true;
+    }, [
+      billableSessionTurnCount,
+      billingEntitlement?.checkoutPending,
+      billingEntitlement?.effectivePlanTier,
+      captureSessionEvent,
+      showTurnBlockToast,
+      t,
+      workspaceId,
+    ]);
+    const editableLastUserMessageId = useMemo(() => {
+      if (
+        session.isArchived ||
+        isGoalActive ||
+        session.cliType !== 'builtin' ||
+        (session.agentType !== 'codex' && session.agentType !== 'claude')
+      ) {
+        return null;
+      }
+      let userIndex = -1;
+      for (let index = sessionHistory.length - 1; index >= 0; index -= 1) {
+        if (sessionHistory[index]?.role === 'user') {
+          userIndex = index;
+          break;
+        }
+      }
+      const userMessage = sessionHistory[userIndex];
+      if (
+        !userMessage ||
+        userMessage.status === 'pending_apply' ||
+        userMessage.status === 'delivery_unknown' ||
+        (userMessage.inputConfig as Record<string, unknown> | undefined)?._lodyDeliveryKind ===
+          'steer'
+      ) {
+        return null;
+      }
+
+      for (let index = userIndex - 1; index >= 0; index -= 1) {
+        const entry = sessionHistory[index];
+        if (!entry) continue;
+        if (entry.role === 'user') return null;
+        if (entry.role !== 'assistant') continue;
+        if (entry.finished !== true || !entry.acpTurnId || !session.agentConfigId) return null;
+        const capability =
+          sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)];
+        return getAcpCapabilityCacheEntryAuthority(capability, undefined) === 'authoritative' &&
+          capability?.sessionFork === true
+          ? userMessage.id
+          : null;
+      }
+
+      // The first user message uses session/new and therefore has no fork boundary.
+      return userMessage.id;
+    }, [
+      isGoalActive,
+      session.agentConfigId,
+      session.agentType,
+      session.cliType,
+      session.isArchived,
+      sessionHistory,
+      sessionMachine?.acpCapabilities,
+    ]);
+    const handleEditLastUser = useCallback(
+      async (
+        message: SessionHistoryParsed,
+        submission: UserMessageEditSubmission
+      ): Promise<boolean> => {
+        // `submission.text` is already expanded (session/skill/agent-role tokens
+        // rewritten to their agent-facing forms) and trimmed; `submission.spans`
+        // records where each mention landed so the transcript paints the user's
+        // own wording back over it — identical to a fresh send.
+        const nextText = submission.text;
+        const requesterUserId = currentUser?.id ?? session.userId;
+        if (
+          !runtime ||
+          !requesterUserId ||
+          message.id !== editableLastUserMessageId ||
+          !nextText ||
+          !guardNewBillableTurn()
+        ) {
+          return false;
+        }
+
+        const originalBlocks = historyItemsToInputBlocks(message.items);
+        const inputBlocks: SessionInputBlock[] = [];
+        let replacedText = false;
+        for (const block of originalBlocks) {
+          if (block.type === 'text') {
+            if (!replacedText) {
+              inputBlocks.push({
+                type: 'text',
+                text: nextText,
+                ...(submission.spans ? { spans: submission.spans } : {}),
+              });
+              replacedText = true;
+            }
+            continue;
+          }
+          inputBlocks.push(block);
+        }
+        if (!replacedText) {
+          inputBlocks.push({
+            type: 'text',
+            text: nextText,
+            ...(submission.spans ? { spans: submission.spans } : {}),
+          });
+        }
+
+        const originalConfig = normalizeSessionTurnInputConfig(message.inputConfig) ?? {};
+        const inputConfig: SessionTurnInputConfig = {
+          ...originalConfig,
+          prompt: extractPromptPreviewFromInputBlocks(inputBlocks),
+          inputBlocks,
+          cliType: session.cliType,
+          agentType: session.agentType,
+        };
+        const replacementUserTurnId = uuidv4();
+        try {
+          const response = await runtime.requestSessionEditAndResend(
+            session.machineId,
+            {
+              sessionId: session.id,
+              expectedUserTurnId: message.id,
+              replacementUserTurnId,
+              requestedByUserId: requesterUserId,
+              timestamp: new Date(getServerNow()).toISOString(),
+              inputConfig,
+            },
+            { timeoutMs: 120_000 }
+          );
+          if (!response?.success) {
+            toast.error(
+              response?.error?.message ??
+                t('sessions.editAndResendFailed', 'Unable to edit and resend this message')
+            );
+            return false;
+          }
+        } catch (error) {
+          console.warn('Edit and resend RPC failed', error);
+          toast.error(t('sessions.editAndResendFailed', 'Unable to edit and resend this message'));
+          return false;
+        }
+        captureSessionEvent('session/edit_and_resend_succeeded', {
+          replaced_user_turn_id: message.id,
+          replacement_user_turn_id: replacementUserTurnId,
+        });
+        return true;
+      },
+      [
+        captureSessionEvent,
+        currentUser?.id,
+        editableLastUserMessageId,
+        guardNewBillableTurn,
+        runtime,
+        session.agentType,
+        session.cliType,
+        session.id,
+        session.machineId,
+        session.userId,
+        t,
+      ]
+    );
+    const searchBlocks = useIncrementalSearchBlocks(conversationView, isSearchOpen);
+    const normalizedSearchQuery = useMemo(
+      () => normalizeSessionSearchQuery(deferredSearchQuery),
+      [deferredSearchQuery]
+    );
+    const searchResults = useMemo<SessionSearchResult[]>(
+      () => buildSessionSearchResults(searchBlocks, normalizedSearchQuery),
+      [normalizedSearchQuery, searchBlocks]
+    );
+    const activeSearchResult = searchResults[activeSearchResultIndex] ?? null;
+    const searchBlockMatches = useMemo(() => {
+      const next = new Map<
+        string,
+        {
+          blockId: string;
+          resultIds: string[];
+          activeResultId: string | null;
+          activeOccurrenceIndex: number | null;
+        }
+      >();
+
+      searchResults.forEach((result) => {
+        const existing = next.get(result.blockId);
+        if (existing) {
+          existing.resultIds.push(result.resultId);
+          if (activeSearchResult?.resultId === result.resultId) {
+            existing.activeResultId = result.resultId;
+            existing.activeOccurrenceIndex = result.localIndex;
+          }
+          return;
+        }
+
+        next.set(result.blockId, {
+          blockId: result.blockId,
+          resultIds: [result.resultId],
+          activeResultId: activeSearchResult?.resultId === result.resultId ? result.resultId : null,
+          activeOccurrenceIndex:
+            activeSearchResult?.resultId === result.resultId ? result.localIndex : null,
+        });
+      });
+
+      return next;
+    }, [activeSearchResult?.resultId, searchResults]);
+    const searchContextValue = useMemo(() => {
+      const isSearchActive = isSearchOpen && normalizedSearchQuery.length > 0;
+      const matchedBlockIds = isSearchActive ? Array.from(searchBlockMatches.keys()) : [];
+      const activeBlockId = isSearchActive ? (activeSearchResult?.blockId ?? null) : null;
+      return {
+        isOpen: isSearchActive,
+        query: isSearchActive ? normalizedSearchQuery : '',
+        activeBlockId,
+        activeResultId: isSearchActive ? (activeSearchResult?.resultId ?? null) : null,
+        blockMatches: isSearchActive ? searchBlockMatches : new Map(),
+        hasMatchedPrefix: (prefix: string) =>
+          matchedBlockIds.some((blockId) => blockId === prefix || blockId.startsWith(`${prefix}:`)),
+        hasActivePrefix: (prefix: string) =>
+          activeBlockId !== null &&
+          (activeBlockId === prefix || activeBlockId.startsWith(`${prefix}:`)),
+      };
+    }, [
+      activeSearchResult?.blockId,
+      activeSearchResult?.resultId,
+      isSearchOpen,
+      normalizedSearchQuery,
+      searchBlockMatches,
+    ]);
+
+    const focusSearchInput = useCallback(() => {
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
+    }, []);
+
+    const openSearch = useCallback(() => {
+      if (!isSearchOpen) {
+        captureSessionEvent('session/search_opened', {
+          history_count: sessionHistoryLength,
+          searchable_block_count: searchBlocks.length,
+          source: 'conversation',
+        });
+      }
+      setIsSearchOpen(true);
+      focusSearchInput();
+    }, [
+      captureSessionEvent,
+      focusSearchInput,
+      isSearchOpen,
+      searchBlocks.length,
+      sessionHistoryLength,
+    ]);
+
+    const closeSearch = useCallback(() => {
+      captureSessionEvent('session/search_closed', {
+        had_query: normalizedSearchQuery.length > 0,
+        query_length: searchQuery.trim().length,
+        result_count: searchResults.length,
+      });
+      setIsSearchOpen(false);
+    }, [captureSessionEvent, normalizedSearchQuery.length, searchQuery, searchResults.length]);
+
+    const moveToSearchResult = useCallback(
+      (direction: 'previous' | 'next') => {
+        if (searchResults.length === 0) {
+          return;
+        }
+        captureSessionEvent('session/search_navigated', {
+          direction,
+          result_count: searchResults.length,
+          current_index: activeSearchResultIndex,
+        });
+        startTransition(() => {
+          setActiveSearchResultIndex((previousIndex) => {
+            if (direction === 'previous') {
+              return previousIndex <= 0 ? searchResults.length - 1 : previousIndex - 1;
+            }
+            return previousIndex >= searchResults.length - 1 ? 0 : previousIndex + 1;
+          });
+        });
+      },
+      [activeSearchResultIndex, captureSessionEvent, searchResults.length]
+    );
+
+    useEffect(() => {
+      if (!isSearchOpen || normalizedSearchQuery.length === 0) {
+        return undefined;
+      }
+
+      const analyticsKey = `${session.id}:${normalizedSearchQuery}:${searchResults.length}`;
+      const timeoutId = window.setTimeout(() => {
+        if (lastSearchAnalyticsKeyRef.current === analyticsKey) {
+          return;
+        }
+        lastSearchAnalyticsKeyRef.current = analyticsKey;
+        captureSessionEvent('session/search_performed', {
+          query_length: searchQuery.trim().length,
+          result_count: searchResults.length,
+          searchable_block_count: searchBlocks.length,
+          searchable_block_type_counts: countSearchBlockTypes(searchBlocks),
+          matched_block_count: searchBlockMatches.size,
+        });
+      }, 750);
+
+      return () => window.clearTimeout(timeoutId);
+    }, [
+      captureSessionEvent,
+      isSearchOpen,
+      normalizedSearchQuery,
+      searchBlockMatches.size,
+      searchBlocks,
+      searchQuery,
+      searchResults.length,
+      session.id,
+    ]);
+
+    useEffect(() => {
+      setIsSearchOpen(false);
+      setSearchQuery('');
+      setActiveSearchResultIndex(0);
+    }, [session.id]);
+
+    const handleSearchQueryChange = useCallback((next: string) => {
+      setSearchQuery(next);
+      setActiveSearchResultIndex(0);
+    }, []);
+
+    // ── Page-level drag-and-drop ────────────────────────────────────────
+    // Two kinds land on the whole conversation, not just on the composer: image
+    // and file attachments, and a session dragged out of the sidebar, which
+    // becomes a mention of that conversation. Each zone ignores the other's
+    // transfer, so they share the container without competing for it.
+    const canHandlePageDrop = !isArchivedSession && !isMobile && !hideMessageArea;
+    const imageDropZone = useDropZone({
+      enabled: canHandlePageDrop,
+      accepts: hasFileTransfer,
+      onDrop: useCallback((dataTransfer: DataTransfer) => {
+        const { files, directories } = readDroppedTransfer(dataTransfer);
+        if (files.length > 0) {
+          inputAreaRef.current?.handleImageDrop(files);
+        }
+        if (directories.length > 0) {
+          inputAreaRef.current?.handleDirectoryDrop(directories);
+        }
+      }, []),
+    });
+    const { dropZone: sessionMentionDropZone, overlayActive: sessionMentionOverlay } =
+      useSessionMentionDropZone({
+        enabled: canHandlePageDrop,
+        excludeSessionId: session.id,
+        observeInFlight: paintSessionMentionOverlay && isVisible,
+        onDropSessionId: useCallback((droppedSessionId: string) => {
+          inputAreaRef.current?.insertSessionMention(droppedSessionId);
+        }, []),
+      });
+    const pageDropHandlers = mergeDropZoneHandlers(imageDropZone, sessionMentionDropZone);
+
+    useEffect(() => {
+      if (searchResults.length === 0) {
+        if (activeSearchResultIndex !== 0) {
+          setActiveSearchResultIndex(0);
+        }
+        return;
+      }
+      if (activeSearchResultIndex < searchResults.length) {
+        return;
+      }
+      setActiveSearchResultIndex(searchResults.length - 1);
+    }, [activeSearchResultIndex, searchResults.length]);
+
+    useEffect(() => {
+      if (hideMessageArea) {
+        return undefined;
+      }
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.defaultPrevented) {
+          return;
+        }
+        // Exact chord only: ⌘F (macOS) / Ctrl+F (Windows/Linux). Refuse any extra
+        // modifier (Shift/Alt/the other primary mod) so chords like ⌘⌥F, ⌘⇧F, or
+        // ⌘⌃F keep their other meanings and are not stolen via preventDefault.
+        // Matches the command registry's Mod+F matcher (primary-mod exclusive).
+        if (!matchesKeyboardEvent(event, FIND_IN_CHAT_BINDING)) {
+          return;
+        }
+        event.preventDefault();
+        openSearch();
+      };
+
+      window.addEventListener('keydown', handleKeyDown);
+      return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [hideMessageArea, openSearch]);
+
+    useEffect(() => {
+      if (!isSearchOpen || !activeSearchResult) {
+        return undefined;
+      }
+
+      // Disable smooth scrolling and sticky auto-scroll during search navigation
+      // to prevent virtua animation from fighting scrollIntoView and causing freezes.
+      suppressStickyAutoScrollRef.current = true;
+      chatStreamRef.current?.scrollToIndex(activeSearchResult.messageIndex, false);
+
+      let cancelled = false;
+      let attempts = 0;
+      const maxAttempts = 12;
+
+      const tryReveal = () => {
+        if (cancelled) {
+          // Don't reset suppressStickyAutoScrollRef here — cleanup already handles it.
+          // Resetting here would race with a newer effect instance that has already
+          // set it back to true.
+          return;
+        }
+        const root = messageAreaRef.current;
+        if (!root) {
+          return;
+        }
+
+        const byResult = root.querySelector(
+          `[data-search-result-id="${activeSearchResult.resultId}"]`
+        );
+        const byBlock = root.querySelector(
+          `[data-search-block-id="${activeSearchResult.blockId}"]`
+        );
+        const target = (byResult ?? byBlock) as HTMLElement | null;
+
+        if (target) {
+          target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          suppressStickyAutoScrollRef.current = false;
+          return;
+        }
+
+        if (attempts >= maxAttempts) {
+          suppressStickyAutoScrollRef.current = false;
+          return;
+        }
+        attempts += 1;
+        setTimeout(() => {
+          requestAnimationFrame(tryReveal);
+        }, 50);
+      };
+
+      // Give the instant scroll + virtual-list render a short buffer before revealing.
+      const timeoutId = window.setTimeout(() => {
+        requestAnimationFrame(tryReveal);
+      }, 100);
+
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timeoutId);
+        suppressStickyAutoScrollRef.current = false;
+      };
+    }, [activeSearchResult, isSearchOpen]);
+
+    // Pasting a transcript elsewhere loses the session it came from, so the export
+    // header carries the repo and branch. Names only reach turn headings when the
+    // conversation has more than one human in it; the builder makes that call.
+    const conversationCopySource = useMemo(() => {
+      const repo = (resolveProjectGitHubRepo(session.project) ?? session.repoFullName)?.trim();
+      const branch = session.branchName?.trim();
+      return [repo, branch].filter(Boolean).join(' \u00b7 ') || undefined;
+    }, [session.branchName, session.project, session.repoFullName]);
+
+    const conversationCopyParticipants = useMemo(() => {
+      const names: Record<string, string> = {};
+      for (const member of workspaceMembers) {
+        names[member.userId] = member.name;
+      }
+      return names;
+    }, [workspaceMembers]);
+
+    const handleCopyConversationHistory = useCallback(
+      async (throughMessageId?: string) => {
+        if (!conversationView?.turnCount) {
+          captureSessionEvent('session/history_copy_failed', {
+            reason: 'empty_history',
+            history_count: 0,
+          });
+          toast.error(
+            t('sessions.copyConversationHistoryEmpty', 'No conversation history to copy')
+          );
+          return;
+        }
+
+        const turnCount = conversationView.turnCount;
+        try {
+          const history = conversationCopyRange(await conversationView.readAll(), throughMessageId);
+          const last = history.at(-1);
+          const { markdown, stats } = buildConversationMarkdown({
+            workspaceId: workspaceId ?? undefined,
+            history: history as Parameters<typeof buildConversationMarkdown>[0]['history'],
+            title: session.title ?? undefined,
+            source: conversationCopySource,
+            participants: conversationCopyParticipants,
+            // Header, not a trailing line: whoever reads this next has to know the
+            // last turn is cut short before reading it. See the builder's option.
+            incompleteFinalResponse:
+              last?.role === 'assistant' && !last.finished
+                ? t(
+                    'sessions.copyContextIncomplete',
+                    'The last response was still generating when copied.'
+                  )
+                : undefined,
+          });
+          await navigator.clipboard.writeText(markdown);
+          captureSessionEvent('session/history_copy_succeeded', {
+            history_count: turnCount,
+            prompt_length: stats.chars,
+            estimated_tokens: stats.estimatedTokens,
+            over_budget: stats.overBudget,
+            thinking_truncated: stats.thinkingTruncated,
+            terminal_omitted: stats.terminalOutputOmitted,
+            tool_calls_collapsed: stats.toolCallsCollapsed,
+            tool_results_truncated: stats.toolResultsTruncated,
+          });
+          capturePostHogEvent(postHog, 'export/context_markdown_copied', {
+            scope: throughMessageId ? 'through_message' : 'full',
+            history_count: turnCount,
+          });
+          toast.success(describeCopiedConversation(stats, t));
+        } catch (error) {
+          console.error('Failed to copy conversation history', error);
+          captureSessionEvent('session/history_copy_failed', {
+            reason: 'clipboard_error',
+            history_count: turnCount,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: error instanceof Error ? error.message : String(error),
+          });
+          toast.error(
+            t('sessions.copyConversationHistoryFailed', 'Failed to copy conversation history')
+          );
+        }
+      },
+      [
+        captureSessionEvent,
+        conversationCopyParticipants,
+        conversationCopySource,
+        workspaceId,
+        session.title,
+        conversationView,
+        postHog,
+        t,
+      ]
+    );
+
+    // Inactive tabs and collapsed side chats stay mounted for fast switching, so
+    // being mounted is not evidence the user saw this conversation: only the
+    // visible surface may clear unread state. Otherwise opening a parent session
+    // marks every one of its sub-sessions read at once.
+    const lastReadAtForReceiptRef = useRef(parseTimestamp(session.lastReadAt));
+    lastReadAtForReceiptRef.current = parseTimestamp(session.lastReadAt);
+
+    useEffect(() => {
+      const lastMessageAt = parseTimestamp(session.lastMessageAt);
+      if (
+        !shouldMarkSessionRead({
+          rendersConversation: !hideMessageArea,
+          isVisible: isVisible && !preparingWindow,
+          lastMessageAt,
+          lastReadAt: lastReadAtForReceiptRef.current,
+        })
+      ) {
+        return;
+      }
+      void markSessionRead(session.id, session.lastMessageAt ?? null).catch((error: unknown) => {
+        console.warn('Failed to mark session as read', error);
+      });
+      // A receipt gets a new opportunity when this surface becomes visible or
+      // a new message arrives. Deliberately do not depend on lastReadAt: moving
+      // that receipt backwards is the user's explicit "Mark as unread" action,
+      // which must remain visible until they leave and reopen the conversation.
+    }, [
+      hideMessageArea,
+      isVisible,
+      preparingWindow,
+      markSessionRead,
+      session.id,
+      session.lastMessageAt,
+    ]);
+
+    const isDispatching = inputActionState === 'dispatching';
+    const isAgentBusy = isSessionPromptBusy({
+      isDispatching,
+      isSessionWorking,
+      isGoalActive,
+    });
+    const peekSessionStore = useCallback(
+      () => runtime?.peekSessionStore?.(session.id),
+      [runtime, session.id]
+    );
+    useSessionDocStaleReport({
+      sessionId: session.id,
+      docReady: sessionDocReady && !hideMessageArea,
+      machineOnlineStatus: sessionMachineOnlineStatus,
+      agentBusy: isAgentBusy,
+      activeAssistantTurnId: activeAssistantTurnId ?? null,
+      lastMessageAt: session.lastMessageAt,
+      peekStore: peekSessionStore,
+    });
+    const canStopAgent = canStopAgentEnabled({
+      isContextCompacting,
+      isSessionActive,
+      activeAssistantTurnId: activeAssistantTurnId ?? null,
+      isGoalActive,
+      canPauseGoal,
+    });
+    const latestCompletedProposedPlan = useMemo(
+      () => latestProposedPlanFromFacts(turnFacts.ordered),
+      [turnFacts.ordered]
+    );
+    const isCodexPlanSession = session.agentType === 'codex';
+    const isProposedPlanDecisionPending =
+      latestCompletedProposedPlan !== null &&
+      pendingProposedPlanDecisionKey === latestCompletedProposedPlan.key;
+    const shouldShowProposedPlanDecisionPrompt = shouldShowCodexProposedPlanDecision({
+      plan: latestCompletedProposedPlan,
+      dismissed:
+        latestCompletedProposedPlan !== null &&
+        dismissedProposedPlanDecisionKeys.has(latestCompletedProposedPlan.key),
+      pending: isProposedPlanDecisionPending,
+      isCodexSession: isCodexPlanSession,
+      isSessionIdle: session.status?.type === 'idle',
+      isSessionActive,
+      isAgentBusy,
+    });
+    const isProposedPlanDecisionReady =
+      !isMachineRemoved && !isArchivedSession && !isExternalHistoryRefreshing;
+
+    const sessionBranch = useMemo(
+      () =>
+        resolveBaseBranchPreference({
+          preferredBranch: getProjectRefBranch(session.project),
+          baseBranch: session.baseBranch,
+        }),
+      [session.baseBranch, session.project]
+    );
+    const sessionProject = useMemo<ProjectRef | undefined>(() => {
+      const rawProject = session.project as
+        | (
+            | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
+            | {
+                kind: 'local';
+                localProjectId?: unknown;
+                branch?: unknown;
+                githubRepoFullName?: unknown;
+                useWorktree?: unknown;
+              }
+          )
+        | undefined;
+      if (rawProject?.kind === 'github') {
+        const projectRepoFullName =
+          typeof rawProject.repoFullName === 'string'
+            ? rawProject.repoFullName.trim()
+            : (session.repoFullName?.trim() ?? '');
+        if (!projectRepoFullName) {
+          return undefined;
+        }
+        const branch =
+          typeof rawProject.branch === 'string' && rawProject.branch.trim()
+            ? rawProject.branch.trim()
+            : sessionBranch;
+        return { kind: 'github', repoFullName: projectRepoFullName, branch };
+      }
+      if (rawProject?.kind === 'local') {
+        if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
+          return undefined;
+        }
+        const branch =
+          typeof rawProject.branch === 'string' && rawProject.branch.trim()
+            ? rawProject.branch.trim()
+            : undefined;
+        return {
+          kind: 'local',
+          localProjectId: rawProject.localProjectId as LocalProjectId,
+          githubRepoFullName:
+            typeof rawProject.githubRepoFullName === 'string' &&
+            rawProject.githubRepoFullName.trim()
+              ? rawProject.githubRepoFullName.trim()
+              : (session.repoFullName?.trim() ?? undefined),
+          ...(branch ? { branch } : {}),
+          ...(typeof rawProject.useWorktree === 'boolean'
+            ? { useWorktree: rawProject.useWorktree }
+            : session.isWorktree
+              ? { useWorktree: true }
+              : {}),
+        };
+      }
+      const fallbackRepo = session.repoFullName?.trim();
+      if (!fallbackRepo) {
+        return undefined;
+      }
+      return { kind: 'github', repoFullName: fallbackRepo, branch: sessionBranch };
+    }, [session.isWorktree, session.project, session.repoFullName, sessionBranch]);
+    const trackUserInterruptEnd = useCallback(() => {
+      const timing = summarizeSessionEndTiming(conversationIndexRows);
+      capturePostHogEvent(postHog, 'session/end_user_interrupt', {
+        session_id: session.id,
+        workspace_id: workspaceId ?? null,
+        machine_id: session.machineId,
+        agent_config_id: session.agentConfigId ?? null,
+        cli_type: session.cliType,
+        agent_type: session.agentType,
+        project_kind: sessionProject?.kind ?? 'none',
+        repo_full_name: resolveProjectGitHubRepo(sessionProject) ?? session.repoFullName ?? null,
+        duration_ms: timing.duration_ms,
+        turn_count: timing.turn_count,
+        first_to_last_turn_ms: timing.first_to_last_turn_ms,
+        permission_wait_ms: timing.permission_wait_ms,
+      });
+    }, [
+      postHog,
+      session.agentConfigId,
+      session.cliType,
+      session.agentType,
+      session.id,
+      session.machineId,
+      session.repoFullName,
+      conversationIndexRows,
+      sessionProject,
+      workspaceId,
+    ]);
+    const isFinalizing = isSessionFinalizing(liveSessionStatus);
+    // Resolve the same sender as the formal user row before owner confirmation.
+    const pendingSender = useCloudQuery(
+      cloudOperations.auth.getUserById,
+      currentUser?.id && workspaceId ? { userId: currentUser.id, workspaceId } : 'skip'
+    );
+    const pendingMessages = useSessionPendingMessages({
+      sessionId: session.id,
+      history: conversationView,
+      user: pendingSender,
+      conversationFontSize,
+    });
+    // Presence owns liveness; the same pending queue as the composer supplies
+    // the kind of human input. Core metadata works for every ACP provider.
+    const permissionSessionHistory = availableSessionTailHistory as unknown as Parameters<
+      typeof FloatingPermissionRequest
+    >[0]['sessionHistory'];
+    const isAwaitingQuestion = hasPendingAskUserQuestion(
+      liveSessionStatus ?? undefined,
+      permissionSessionHistory
+    );
+    const agentActivityLabel =
+      initStatusLabel && !isEmptyConversation
+        ? initStatusLabel
+        : isSessionActive
+          ? isAwaitingQuestion
+            ? t('sessions.statusIndicator.waitingForAnswer')
+            : liveSessionStatus?.type === 'requestPermission'
+              ? t('sessions.statusIndicator.requestPermission')
+              : isFinalizing
+                ? t('sessions.statusIndicator.finalizing')
+                : runningActivity === 'imageGenerating'
+                  ? t('sessions.statusIndicator.imageGenerating')
+                  : // Reading, running and editing all read as "Working"; the
+                    // collapsed tool groups above already say which.
+                    runningActivity === 'exploring' || runningActivity === 'writing'
+                    ? t('sessions.working', 'Working')
+                    : t('sessions.statusIndicator.thinking')
+          : hasPendingDispatch && statusStripState == null
+            ? // Pre-start only while the turn can actually start: any
+              // connection/machine problem (browser offline, machine removed or
+              // offline) hands the story to the status chip instead.
+              t('sessions.statusIndicator.pendingDispatch')
+            : pendingMessages.isSending && statusStripState == null
+              ? t('sessions.sendStatus.sendingWithoutSize')
+              : null;
+    const agentActivityTone =
+      isSessionActive && (isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission')
+        ? 'warning'
+        : 'primary';
+    // Waiting on the user is not work in progress: that status does not shimmer.
+    const agentActivityShimmer = agentActivityTone !== 'warning';
+    // Presence, not the history's `finished` flag: a turn whose daemon died
+    // before finalizing stays unfinished forever but is not running.
+    const liveTurnActivity: LiveTurnActivity | null = isSessionActive
+      ? isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission'
+        ? 'awaitingUser'
+        : 'working'
+      : null;
+    const historyLive = useHistoryLiveWindow(
+      resolveHistoryLiveSync(sessionDocSyncState, browserOnline)
+    );
+
+    /**
+     * A direct send holds its message at the top of the viewport while the
+     * reply streams into the room below it. A guide (sent while the agent is
+     * working) leaves the reader's position alone, as a queued message does.
+     */
+    const anchorChatToMessage = useCallback((messageId: string) => {
+      chatStreamRef.current?.anchorMessage(messageId);
+    }, []);
+
+    const guideHistoryEntry = useCallback(
+      async (userTurnId: string, expectedTurnId: string): Promise<boolean> => {
+        return await requestSessionSteer(session.id, expectedTurnId, userTurnId, {
+          machineId: session.machineId,
+        });
+      },
+      [requestSessionSteer, session.id, session.machineId]
+    );
+
+    const enqueueInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: {
+          attachments?: SessionAttachmentDraft[];
+          createHistory?: boolean;
+          existingUserTurnId?: string;
+          requestDispatch?: boolean;
+          guideExpectedTurnId?: string;
+          modeIdOverride?: string | null;
+          modelIdOverride?: string | null;
+          configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
+          agentRole?: SessionTurnAgentRoleSelection;
+          mcpServerIds?: readonly McpServerId[];
+        }
+      ): Promise<boolean> => {
+        try {
+          const turnModeId =
+            options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
+          const turnModelId =
+            options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
+          const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+          const derivedUserId = currentUser?.id ?? session.userId;
+          const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
+          const issuePRMentions = prompt
+            ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
+            : undefined;
+          const inputConfig = buildSessionTurnInputConfig({
+            inputBlocks,
+            cliType: session.cliType,
+            agentType: session.agentType,
+            modeId: turnModeId,
+            modelId: turnModelId,
+            configOptionValues: turnConfigOptionValues,
+            issuePRMentions,
+            mcpServerIds: [...(options?.mcpServerIds ?? mcpSelection.selectedIds)],
+            agentRoleId:
+              options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
+            agentRoleRevision: options?.agentRole?.agentRoleRevision,
+            memory:
+              options?.agentRole === undefined
+                ? sessionConversationConfig.memory
+                : options.agentRole?.memory,
+            agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
+            resume: session.acpSessionId ?? undefined,
+          });
+
+          const onAccepted = captureRunConfigForSend(inputConfig);
+          let userTurnId = options?.existingUserTurnId?.trim() || null;
+          if (!userTurnId && options?.createHistory) {
+            const pendingHistoryEntry = buildDraftUserHistoryEntry(
+              {
+                userId: derivedUserId,
+                inputBlocks,
+                timestamp: new Date().toISOString(),
+                inputConfig,
+                status: options?.guideExpectedTurnId ? 'pending_apply' : 'pending',
+              },
+              options?.attachments
+            );
+            if (!pendingHistoryEntry) {
+              return false;
+            }
+            if (!guardNewBillableTurn()) {
+              return false;
+            }
+            const { entry: historyEntry } = await addSessionHistory(pendingHistoryEntry, {
+              dispatch: options?.requestDispatch === true,
+              guideExpectedTurnId: options?.guideExpectedTurnId,
+              attachments: options?.attachments,
+              onAccepted,
+            });
+            userTurnId = historyEntry.id;
+            touchSessionActivity(session.id).catch((err: unknown) => {
+              console.warn('Failed to update session lastMessageAt/lastReadAt', err);
+            });
+          } else if (userTurnId) {
+            await updateHistoryEntry(userTurnId, (entry) => ({
+              ...entry,
+              status: 'pending',
+              inputConfig,
+              read: false,
+            }));
+          }
+
+          // Track CRDT sync to server for this message
+          if (userTurnId) {
+            trackMessageSend(userTurnId);
+          }
+          if (options?.requestDispatch && userTurnId) {
+            void requestSessionDispatch(session.id, userTurnId, {
+              inputConfig,
+              machineId: session.machineId,
+            }).catch((err: unknown) => {
+              console.error('Failed to request session dispatch', err);
+              captureSessionEvent('session/message_dispatch_failed', {
+                route: 'direct_dispatch',
+                error_name: err instanceof Error ? err.name : typeof err,
+                error_message: getErrorMessage(err),
+              });
+              // A failed dispatch must unblock resend right away; otherwise the
+              // composer stays locked until DISPATCHING_TIMEOUT_MS expires.
+              directDispatchInFlightRef.current = false;
+              setInputActionState('ready');
+              toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+            });
+          } else if (options?.guideExpectedTurnId && userTurnId) {
+            void guideHistoryEntry(userTurnId, options.guideExpectedTurnId)
+              .then((applied) => {
+                captureSessionEvent('session/message_guide_result', {
+                  user_turn_id: userTurnId,
+                  applied,
+                });
+              })
+              .catch((error: unknown) => {
+                console.error('Failed to apply guide message', error);
+                toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
+              });
+          }
+
+          if (userTurnId && !options?.guideExpectedTurnId) anchorChatToMessage(userTurnId);
+          return true;
+        } catch (err) {
+          console.error('Failed to queue session message', err);
+          captureSessionEvent('session/message_enqueue_failed', {
+            route: 'direct_dispatch',
+            error_name: err instanceof Error ? err.name : typeof err,
+            error_message: getErrorMessage(err),
+          });
+          toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+          return false;
+        }
+      },
+      [
+        addSessionHistory,
+        captureRunConfigForSend,
+        captureSessionEvent,
+        configOptionValues,
+        currentUser?.id,
+        guardNewBillableTurn,
+        guideHistoryEntry,
+        knownIssuePrItems,
+        sessionConversationConfig.memory,
+        mcpSelection.selectedIds,
+        repoFullName,
+        requestSessionDispatch,
+        anchorChatToMessage,
+        selectedModeId,
+        selectedModelId,
+        session.acpSessionId,
+        session.agentType,
+        session.cliType,
+        session.id,
+        session.machineId,
+        session.userId,
+        trackMessageSend,
+        touchSessionActivity,
+        updateHistoryEntry,
+        t,
+      ]
+    );
+
+    const queueInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: Pick<
+          DispatchInputBlocksOptions,
+          | 'modeIdOverride'
+          | 'modelIdOverride'
+          | 'configOptionValuesOverride'
+          | 'agentRole'
+          | 'attachments'
+          | 'mcpServerIds'
+        >
+      ): Promise<boolean> => {
+        try {
+          const turnModeId =
+            options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
+          const turnModelId =
+            options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
+          const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+          const derivedUserId = currentUser?.id ?? session.userId;
+          const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
+          const issuePRMentions = prompt
+            ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
+            : undefined;
+          const inputConfig = buildSessionTurnInputConfig({
+            inputBlocks,
+            cliType: session.cliType,
+            agentType: session.agentType,
+            modeId: turnModeId,
+            modelId: turnModelId,
+            configOptionValues: turnConfigOptionValues,
+            issuePRMentions,
+            mcpServerIds: [...(options?.mcpServerIds ?? mcpSelection.selectedIds)],
+            agentRoleId:
+              options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
+            agentRoleRevision: options?.agentRole?.agentRoleRevision,
+            memory:
+              options?.agentRole === undefined
+                ? sessionConversationConfig.memory
+                : options.agentRole?.memory,
+            agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
+            resume: session.acpSessionId ?? undefined,
+          });
+          const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
+            prompt: inputConfig.prompt,
+            inputBlocks,
+            cliType: inputConfig.cliType,
+            agentType: inputConfig.agentType,
+            modeId: inputConfig.modeId ?? undefined,
+            modelId: inputConfig.modelId ?? undefined,
+            configOptionValues: inputConfig.configOptionValues ?? undefined,
+            issuePRMentions: inputConfig.issuePRMentions ?? undefined,
+            mcpServerIds: [...(options?.mcpServerIds ?? mcpSelection.selectedIds)],
+            agentRoleId: inputConfig.agentRoleId,
+            agentRoleRevision: inputConfig.agentRoleRevision,
+            memory: inputConfig.memory,
+            agentRoleSnapshot: inputConfig.agentRoleSnapshot,
+            resume: inputConfig.resume ?? undefined,
+            chainDepth: 0,
+          };
+
+          if (!guardNewBillableTurn()) {
+            return false;
+          }
+          const userTurnId = uuidv4();
+          const onAccepted = captureRunConfigForSend(inputConfig);
+          await pushMessageQueue(
+            {
+              task: prompt || t('sessions.messageQueue.imageOnly', '[Image message]'),
+              project: sessionProject,
+              userId: derivedUserId,
+              userTurnId,
+              acpSessionConfig: queuedInputConfig,
+              attachments: options?.attachments,
+            },
+            { onAccepted }
+          );
+          return true;
+        } catch (err) {
+          console.error('Failed to queue session message', err);
+          captureSessionEvent('session/message_enqueue_failed', {
+            route: 'queue',
+            error_name: err instanceof Error ? err.name : typeof err,
+            error_message: getErrorMessage(err),
+          });
+          toast.error(t('sessions.queueError', 'Failed to queue message'), {
+            description: getErrorMessage(err),
+          });
+          return false;
+        }
+      },
+      [
+        captureRunConfigForSend,
+        captureSessionEvent,
+        configOptionValues,
+        currentUser?.id,
+        guardNewBillableTurn,
+        knownIssuePrItems,
+        sessionConversationConfig.memory,
+        mcpSelection.selectedIds,
+        pushMessageQueue,
+        repoFullName,
+        selectedModeId,
+        selectedModelId,
+        session.acpSessionId,
+        session.agentType,
+        session.cliType,
+        session.userId,
+        sessionProject,
+        t,
+      ]
+    );
+
+    const directDispatchInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: Pick<
+          DispatchInputBlocksOptions,
+          | 'modeIdOverride'
+          | 'modelIdOverride'
+          | 'configOptionValuesOverride'
+          | 'agentRole'
+          | 'attachments'
+          | 'mcpServerIds'
+        >
+      ): Promise<boolean> => {
+        const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+        return await enqueueInputBlocks(inputBlocks, {
+          createHistory: true,
+          requestDispatch: true,
+          modeIdOverride: options?.modeIdOverride,
+          modelIdOverride: options?.modelIdOverride,
+          configOptionValuesOverride: turnConfigOptionValues,
+          agentRole: options?.agentRole,
+          attachments: options?.attachments,
+          mcpServerIds: options?.mcpServerIds,
+        });
+      },
+      [configOptionValues, enqueueInputBlocks]
+    );
+
+    const dispatchInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: DispatchInputBlocksOptions
+      ): Promise<boolean> => {
+        const normalized = normalizeSessionInputBlocks(inputBlocks, '');
+        if (normalized.length === 0 && !options?.attachments?.length) {
+          return false;
+        }
+        if (!sessionDocReady) {
+          return false;
+        }
+
+        const turnModeId =
+          options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
+        const turnModelId =
+          options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
+        const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+        const forceDirect = options?.forceDirect === true;
+        const submitRoute = resolveSessionMessageSubmitRoute({
+          forceDirect,
+          forceQueue: options?.forceQueue === true,
+          invertBehavior: options?.invertSubmitBehavior === true,
+          isPromptBusy: isAgentBusy,
+          hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
+          queuedMessageBehavior,
+          nativeSteerAvailable,
+        });
+        const startedAtMs = getPerformanceNowMs();
+        const inputSummary = summarizeInputBlocksForAnalytics(normalized);
+        if (isArchivedSession) {
+          captureSessionEvent('session/input_blocked', {
+            reason: 'session_archived',
+            entrypoint: 'session_chat',
+            has_pending_images: inputSummary.has_images,
+          });
+          return false;
+        }
+        if (isExternalHistoryRefreshing) {
+          captureSessionEvent('session/input_blocked', {
+            reason: 'external_history_syncing',
+            entrypoint: 'session_chat',
+            has_pending_images: inputSummary.has_images,
+          });
+          return false;
+        }
+        captureSessionEvent('session/message_submit_requested', {
+          ...inputSummary,
+          force_queue: Boolean(options?.forceQueue),
+          force_direct: forceDirect,
+          invert_behavior: Boolean(options?.invertSubmitBehavior),
+          submit_route: submitRoute.type,
+          is_agent_busy: isAgentBusy,
+          mode_id: turnModeId ?? null,
+          model_id: turnModelId ?? null,
+          config_option_count: Object.keys(turnConfigOptionValues).length,
+        });
+        if (submitRoute.type === 'queue') {
+          const accepted = await queueInputBlocks(normalized, {
+            modeIdOverride: turnModeId,
+            modelIdOverride: turnModelId,
+            configOptionValuesOverride: turnConfigOptionValues,
+            agentRole: options?.agentRole,
+            attachments: options?.attachments,
+            mcpServerIds: options?.mcpServerIds,
+          });
+          captureSessionEvent(
+            accepted ? 'session/message_queued' : 'session/message_submit_failed',
+            {
+              ...inputSummary,
+              submit_route: 'queue',
+              duration_ms: getDurationSinceMs(startedAtMs),
+              queue_reason: submitRoute.reason,
+            }
+          );
+          return accepted;
+        }
+
+        if (submitRoute.type === 'guide' && activeAssistantTurnId) {
+          const accepted = await enqueueInputBlocks(normalized, {
+            createHistory: true,
+            guideExpectedTurnId: activeAssistantTurnId,
+            modeIdOverride: turnModeId,
+            modelIdOverride: turnModelId,
+            configOptionValuesOverride: turnConfigOptionValues,
+            agentRole: options?.agentRole,
+            attachments: options?.attachments,
+            mcpServerIds: options?.mcpServerIds,
+          });
+          captureSessionEvent(
+            accepted ? 'session/message_guide_requested' : 'session/message_submit_failed',
+            {
+              ...inputSummary,
+              submit_route: 'guide',
+              duration_ms: getDurationSinceMs(startedAtMs),
+            }
+          );
+          return accepted;
+        }
+
+        if (directDispatchInFlightRef.current) {
+          captureSessionEvent('session/input_blocked', {
+            reason: 'direct_dispatch_in_flight',
+            entrypoint: 'session_chat',
+            has_pending_images: inputSummary.has_images,
+          });
+          return false;
+        }
+
+        directDispatchInFlightRef.current = true;
+        setInputActionState('dispatching');
+
+        const accepted = await directDispatchInputBlocks(normalized, {
+          modeIdOverride: turnModeId,
+          modelIdOverride: turnModelId,
+          configOptionValuesOverride: turnConfigOptionValues,
+          agentRole: options?.agentRole,
+          attachments: options?.attachments,
+          mcpServerIds: options?.mcpServerIds,
+        });
+        // A held send (attachments still preparing) dispatches itself later;
+        // the composer is free again now.
+        if (accepted && runtime?.pendingSends?.hasSession(session.id)) {
+          directDispatchInFlightRef.current = false;
+          setInputActionState('ready');
+        }
+        if (!accepted) {
+          captureSessionEvent('session/message_submit_failed', {
+            ...inputSummary,
+            submit_route: 'direct_dispatch',
+            duration_ms: getDurationSinceMs(startedAtMs),
+          });
+          directDispatchInFlightRef.current = false;
+          setInputActionState('ready');
+        }
+        return accepted;
+      },
+      [
+        runtime?.pendingSends,
+        session.id,
+        captureSessionEvent,
+        configOptionValues,
+        directDispatchInputBlocks,
+        activeAssistantTurnId,
+        enqueueInputBlocks,
+        isExternalHistoryRefreshing,
+        isArchivedSession,
+        isAgentBusy,
+        queueInputBlocks,
+        queuedMessageBehavior,
+        nativeSteerAvailable,
+        sessionDocReady,
+        selectedModeId,
+        selectedModelId,
+      ]
+    );
+
+    const dispatchPrompt = useCallback(
+      async (prompt: string, options?: DispatchInputBlocksOptions): Promise<boolean> => {
+        const inputArea = inputAreaRef.current;
+        const hasRunConfigOverride =
+          options?.modeIdOverride !== undefined ||
+          options?.modelIdOverride !== undefined ||
+          options?.configOptionValuesOverride !== undefined;
+        const agentRole = resolveProgrammaticTurnAgentRole({
+          requested: options?.agentRole,
+          composer: inputArea
+            ? inputArea.getAgentRoleSelection(options)
+            : hasRunConfigOverride
+              ? null
+              : undefined,
+          durableRoleId: sessionConversationConfig.agentRoleId,
+          durableRoleRevision: sessionConversationConfig.agentRoleRevision,
+          durableMemory: sessionConversationConfig.memory,
+        });
+        return await dispatchInputBlocks(
+          [{ type: 'text', text: prompt }],
+          agentRole === undefined ? options : { ...options, agentRole }
+        );
+      },
+      [
+        dispatchInputBlocks,
+        sessionConversationConfig.agentRoleId,
+        sessionConversationConfig.agentRoleRevision,
+        sessionConversationConfig.memory,
+      ]
+    );
+
+    const handleSendMessage = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        agentRole?: SessionTurnAgentRoleSelection,
+        options?: Omit<DispatchInputBlocksOptions, 'agentRole'>
+      ): Promise<boolean> => {
+        return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
+      },
+      [dispatchInputBlocks]
+    );
+
+    const capacityRetry = useCapacityAutoRetry({
+      sessionId: session.id,
+      history: sessionHistory,
+      canRetry:
+        sessionDocReady &&
+        !isAgentBusy &&
+        !isMachineRemoved &&
+        !isArchivedSession &&
+        !isExternalHistoryRefreshing,
+      onRetry: async () =>
+        await dispatchPrompt(
+          t('sessions.capacityRetry.continuationPrompt', CAPACITY_RETRY_CONTINUATION_PROMPT)
+        ),
+      onRetryAttempt: ({ trigger, attempt }) =>
+        captureSessionEvent('session/agent_busy_retry', { trigger, attempt }),
+      onAutoRetryCancelled: ({ pendingAttempt }) =>
+        captureSessionEvent('session/agent_busy_retry_cancelled', {
+          pending_attempt: pendingAttempt,
+        }),
+    });
+
+    // Resend a user turn the missing-history recovery negatively acknowledged:
+    // the row's "Not delivered" label opens a confirmation dialog that calls
+    // this with the turn's exact content. It rides the ordinary send path as a
+    // NEW message — the old turn is never revived.
+    const handleResendUndelivered = useCallback(
+      async (userTurnId: string, inputBlocks: SessionInputBlock[]): Promise<boolean> => {
+        // This is a new Turn with the old content, not a replay of the old run:
+        // freeze the currently committed composer Role beside the current run
+        // config. Copying only the original Role would pair it with unrelated
+        // current mode/model values.
+        const currentAgentRole = resolveProgrammaticTurnAgentRole({
+          composer: inputAreaRef.current?.getAgentRoleSelection(),
+          durableRoleId: sessionConversationConfig.agentRoleId,
+          durableRoleRevision: sessionConversationConfig.agentRoleRevision,
+          durableMemory: sessionConversationConfig.memory,
+        });
+        const accepted = await handleSendMessage(inputBlocks, currentAgentRole);
+        if (accepted) {
+          // The marker stays as a tombstone; terminalize the abandoned entry.
+          try {
+            await updateHistoryEntry(userTurnId, (entry) =>
+              entry.status === 'delivery_unknown'
+                ? entry
+                : {
+                    ...entry,
+                    status: 'canceled',
+                    read: true,
+                  }
+            );
+          } catch (error) {
+            console.warn('Failed to supersede the undelivered user turn', {
+              userTurnId,
+              error,
+            });
+          }
+        }
+        return accepted;
+      },
+      [
+        handleSendMessage,
+        sessionConversationConfig.agentRoleId,
+        sessionConversationConfig.agentRoleRevision,
+        sessionConversationConfig.memory,
+        updateHistoryEntry,
+      ]
+    );
+
+    const handleContinueDiscussingProposedPlan = useCallback(() => {
+      if (!latestCompletedProposedPlan) {
+        return;
+      }
+      setDismissedProposedPlanDecisionKeys((prev) => {
+        const next = new Set(prev);
+        next.add(latestCompletedProposedPlan.key);
+        return next;
+      });
+    }, [latestCompletedProposedPlan]);
+
+    const handleExecuteProposedPlan = useCallback(async () => {
+      if (!latestCompletedProposedPlan || pendingProposedPlanDecisionKeyRef.current) {
+        return;
+      }
+
+      const decisionKey = latestCompletedProposedPlan.key;
+      pendingProposedPlanDecisionKeyRef.current = decisionKey;
+      setPendingProposedPlanDecisionKey(decisionKey);
+
+      const accepted = await dispatchPrompt(
+        t('sessions.proposedPlanDecision.executePrompt', 'Implement the plan'),
+        {
+          ...executionTurnConfigOverrides,
+          forceDirect: true,
+        }
+      );
+
+      if (accepted) {
+        setDismissedProposedPlanDecisionKeys((prev) => {
+          const next = new Set(prev);
+          next.add(decisionKey);
+          return next;
+        });
+      } else {
+        toast.error(t('sessions.proposedPlanDecision.executeError', 'Failed to execute plan'));
+      }
+
+      pendingProposedPlanDecisionKeyRef.current = null;
+      setPendingProposedPlanDecisionKey(null);
+    }, [dispatchPrompt, executionTurnConfigOverrides, latestCompletedProposedPlan, t]);
+
+    const handleGoalCommand = useCallback(
+      async (
+        command: GoalCommand,
+        goal: Extract<MessageContent, { type: 'goal' }> | null = latestGoal,
+        options?: { showPending?: boolean }
+      ): Promise<boolean> => {
+        if (!goalCommands.includes(command)) {
+          captureSessionEvent('session/goal_command_failed', {
+            command,
+            goal_thread_id: goal?.threadId ?? null,
+            error_name: 'UnsupportedGoalCommand',
+            error_message: 'Goal command is unavailable for this agent transport',
+          });
+          toast.error(t('sessions.goal.commandError', 'Failed to send goal command'));
+          return false;
+        }
+
+        if (!goal) {
+          toast.error(t('sessions.goal.commandError', 'Failed to send goal command'));
+          return false;
+        }
+
+        if (options?.showPending !== false) {
+          setPendingGoalCommand({ threadId: goal.threadId, command });
+        }
+
+        try {
+          const response = await requestSessionGoal(session.id, command, {
+            userId: currentUser?.id ?? session.userId,
+            machineId: session.machineId,
+          });
+          if (!response?.accepted) {
+            throw new Error(
+              response?.error ?? `Goal command was ${response?.disposition ?? 'not delivered'}`
+            );
+          }
+          captureSessionEvent('session/goal_command_dispatched', {
+            command,
+            goal_thread_id: goal.threadId,
+            disposition: response.disposition,
+          });
+          return true;
+        } catch (error) {
+          if (options?.showPending !== false) {
+            setPendingGoalCommand((current) =>
+              current?.threadId === goal.threadId && current.command === command ? null : current
+            );
+          }
+          captureSessionEvent('session/goal_command_failed', {
+            command,
+            goal_thread_id: goal.threadId,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.goal.commandError', 'Failed to send goal command'), {
+            description: getErrorMessage(error),
+          });
+          return false;
+        }
+      },
+      [
+        captureSessionEvent,
+        currentUser?.id,
+        goalCommands,
+        latestGoal,
+        requestSessionGoal,
+        session.id,
+        session.machineId,
+        session.userId,
+        t,
+      ]
+    );
+
+    const handleGoalCardCommand = useCallback(
+      (command: GoalCommand, goal: Extract<MessageContent, { type: 'goal' }>) => {
+        if (command === 'resume' || command === 'clear') {
+          captureSessionEvent(
+            command === 'resume' ? 'session/goal_resume_requested' : 'session/goal_clear_requested',
+            { goal_thread_id: goal.threadId, cancel_turn_id: null }
+          );
+        }
+        void handleGoalCommand(command, goal);
+      },
+      [captureSessionEvent, handleGoalCommand]
+    );
+
+    const handleDismissGoalBanner = useCallback(
+      (goal: Extract<MessageContent, { type: 'goal' }>) => {
+        if (!runtime) return;
+        if (session.dismissedGoalThreadId === goal.threadId) return;
+        const roomId = getSessionRoomId(session.id);
+        void runtime.writer.upsertDocMeta(roomId, {
+          dismissedGoalThreadId: goal.threadId,
+        } as Partial<SessionMeta>);
+        captureSessionEvent('session/goal_banner_dismissed', {
+          goal_thread_id: goal.threadId,
+          goal_status: goal.status,
+        });
+      },
+      [captureSessionEvent, runtime, session.id, session.dismissedGoalThreadId]
+    );
+
+    // Allow child sessions to change agent config before first message
+    const isChildSession = isChildTab || !!session.parentSessionId;
+    const handleChildEmptyStateSuggest = useCallback((text: string) => {
+      inputAreaRef.current?.setInputText(text);
+    }, []);
+    // A first message still uploading is the conversation's only content: it
+    // takes the top of the empty stream (where its committed turn will land)
+    // instead of a loading skeleton with the pending row pinned under it.
+    const hasUnsentNewConversation = useAtomValue(
+      sessionUnsentNewConversationAtomFamily(session.id)
+    );
+    const unsentFirstMessage =
+      hasUnsentNewConversation &&
+      sessionHistoryLength === 0 &&
+      pendingMessages.localUserMessages.length === 0;
+    const chatStreamEmptyState = useMemo(
+      () =>
+        unsentFirstMessage ? (
+          pendingMessages.trailingContent
+        ) : contentSyncState === 'cold' ? (
+          <ConversationSkeleton />
+        ) : isChildSession ? (
+          <ChildTabEmptyState onSuggest={handleChildEmptyStateSuggest} />
+        ) : (
+          EMPTY_CHAT_STREAM_EMPTY_STATE
+        ),
+      [
+        contentSyncState,
+        handleChildEmptyStateSuggest,
+        isChildSession,
+        pendingMessages.trailingContent,
+        unsentFirstMessage,
+      ]
+    );
+    const handleAgentConfigChange = useCallback(
+      (selection: AgentSelection) => {
+        if (!runtime) return;
+        const config = agentConfigs.find((c) => c.id === selection.agentId);
+        if (!config) return;
+        const roomId = getSessionRoomId(session.id);
+        void runtime.writer.upsertDocMeta(roomId, {
+          agentConfigId: config.id,
+          cliType: config.cliType,
+          agentType: config.agentType,
+        } as Partial<SessionMeta>);
+      },
+      [runtime, agentConfigs, session.id]
+    );
+
+    // ── Pin management ──────────────────────────────────────────────────
+    const handlePinMessage = useCallback(
+      (historyId: string | null) => {
+        if (!runtime) {
+          captureSessionEvent('session/message_pin_failed', {
+            reason: 'missing_runtime',
+            action: historyId ? 'pin' : 'unpin',
+          });
+          return;
+        }
+        const roomId = getSessionRoomId(session.id);
+        const historyIndex =
+          historyId && conversationView ? conversationView.indexOf(historyId) : -1;
+        // Use empty string as "cleared" — undefined is skipped by upsertDocMeta merge
+        void runtime.writer.upsertDocMeta(roomId, {
+          pinnedHistoryId: historyId ?? '',
+        } as Partial<SessionMeta>);
+        captureSessionEvent(historyId ? 'session/message_pinned' : 'session/message_unpinned', {
+          history_id: historyId ?? null,
+          history_index: historyIndex >= 0 ? historyIndex : null,
+          previous_pinned_history_id: session.pinnedHistoryId || null,
+        });
+      },
+      [captureSessionEvent, conversationView, runtime, session.id, session.pinnedHistoryId]
+    );
+
+    const pinnedHistoryId = session.pinnedHistoryId || null;
+
+    const handleUnpin = useCallback(() => {
+      handlePinMessage(null);
+    }, [handlePinMessage]);
+
+    // The pin context wraps the whole conversation; keep its handler stable.
+    const pinMessage = useStableCallback(handlePinMessage);
+    const pinContextValue = useMemo<SessionPinContextValue>(
+      () => ({
+        pinnedHistoryId,
+        onPin: pinMessage,
+      }),
+      [pinnedHistoryId, pinMessage]
+    );
+
+    // The pinned turn is hydrated on demand through the view; nothing else
+    // needs the whole history for the pin banner.
+    const pinnedTurn = useTurn(conversationView, pinnedHistoryId);
+    const pinnedMessage = useMemo<SessionHistoryParsed | null>(() => {
+      if (!pinnedTurn) return null;
+      const rawItems: unknown = pinnedTurn.items;
+      return {
+        ...pinnedTurn,
+        items: Array.isArray(rawItems) ? rawItems : [],
+        read: pinnedTurn.read ?? false,
+      } as SessionHistoryParsed;
+    }, [pinnedTurn]);
+
+    const handleScrollToMessage = useCallback(
+      (historyId: string) => {
+        const index = conversationView?.indexOf(historyId) ?? -1;
+        if (index >= 0) {
+          chatStreamRef.current?.scrollToIndex(index);
+        }
+      },
+      [conversationView]
+    );
+
+    // Composed, not two fully-inlined strings: the upkeep paragraph then lives in
+    // one key per language instead of being repeated inside both prompts.
+    const prBranchUpkeep = t('sessions.prompts.prBranchUpkeep', PR_BRANCH_UPKEEP_PROMPT);
+    // The origin line tells the user, reading back, that this message came from
+    // the button rather than from something they typed.
+    const createPrPrompt = withQuickActionOrigin(
+      t('sessions.prompts.createPrOrigin', CREATE_PR_ORIGIN_PROMPT),
+      withPrBranchUpkeep(t('sessions.prompts.createPr', CREATE_PR_BASE_PROMPT), prBranchUpkeep)
+    );
+    const createDraftPrPrompt = withQuickActionOrigin(
+      t('sessions.prompts.createDraftPrOrigin', CREATE_DRAFT_PR_ORIGIN_PROMPT),
+      withPrBranchUpkeep(
+        t('sessions.prompts.createDraftPr', CREATE_DRAFT_PR_BASE_PROMPT),
+        prBranchUpkeep
+      )
+    );
+    const commitAndPushPrompt = t('sessions.prompts.commitAndPush', COMMIT_AND_PUSH_PROMPT);
+
+    const handleCreatePr = useCallback(() => {
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'create-pr',
+        has_existing_pr: hasExistingPr,
+        workspace_dirty: workspaceDirty,
+      });
+      void dispatchPrompt(createPrPrompt, executionTurnConfigOverrides);
+    }, [
+      captureSessionEvent,
+      createPrPrompt,
+      dispatchPrompt,
+      executionTurnConfigOverrides,
+      hasExistingPr,
+      workspaceDirty,
+    ]);
+
+    const handleCreateDraftPr = useCallback(() => {
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'create-draft-pr',
+        has_existing_pr: hasExistingPr,
+        workspace_dirty: workspaceDirty,
+      });
+      void dispatchPrompt(createDraftPrPrompt, executionTurnConfigOverrides);
+    }, [
+      captureSessionEvent,
+      createDraftPrPrompt,
+      dispatchPrompt,
+      executionTurnConfigOverrides,
+      hasExistingPr,
+      workspaceDirty,
+    ]);
+
+    const handleCommitAndPush = useCallback(() => {
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'commit-and-push',
+        has_existing_pr: hasExistingPr,
+        workspace_dirty: workspaceDirty,
+      });
+      void dispatchPrompt(commitAndPushPrompt, executionTurnConfigOverrides);
+    }, [
+      captureSessionEvent,
+      commitAndPushPrompt,
+      dispatchPrompt,
+      executionTurnConfigOverrides,
+      hasExistingPr,
+      workspaceDirty,
+    ]);
+
+    const handleResolveConflicts = useCallback(async () => {
+      if (isResolvingConflicts || !latestPr?.url) return;
+      const targetSessionId = session.id;
+      setResolvingConflictsSessionId(targetSessionId);
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'resolve-conflicts',
+        has_existing_pr: true,
+        workspace_dirty: workspaceDirty,
+      });
+      try {
+        await dispatchPrompt(
+          buildResolvePrConflictsPrompt(
+            {
+              repoFullName: latestPrRepoFullName,
+              prNumber: latestPrNumber,
+              prUrl: latestPr.url,
+            },
+            t
+          ),
+          executionTurnConfigOverrides
+        );
+      } finally {
+        setResolvingConflictsSessionId((current) => (current === targetSessionId ? null : current));
+      }
+    }, [
+      captureSessionEvent,
+      dispatchPrompt,
+      executionTurnConfigOverrides,
+      isResolvingConflicts,
+      latestPr,
+      latestPrNumber,
+      latestPrRepoFullName,
+      session.id,
+      t,
+      workspaceDirty,
+    ]);
+
+    const handleFixCiErrors = useCallback(async () => {
+      if (isPrActionPending) return;
+      const targetSessionId = session.id;
+      setPrActionPendingSessionId(targetSessionId);
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'fix-ci-errors',
+        has_existing_pr: true,
+        workspace_dirty: workspaceDirty,
+      });
+      try {
+        const refreshed = await refreshActivePrCheckRuns();
+        if (!refreshed) {
+          toast.error(t('sessions.fixCiErrors.fetchError', 'Failed to load the failed CI checks'));
+          return;
+        }
+        const prompt = buildFixCiErrorsPrompt(
+          {
+            repoFullName: latestPrRepoFullName,
+            pullRequest: refreshed.pullRequest,
+            checkRuns: refreshed.checkRuns,
+          },
+          t
+        );
+        if (!prompt) {
+          toast.info(t('sessions.fixCiErrors.noFailures', 'No failing CI checks were found'));
+          return;
+        }
+        const accepted = await dispatchPrompt(prompt, executionTurnConfigOverrides);
+        if (!accepted) {
+          toast.error(t('sessions.fixCiErrors.sendError', 'Failed to send the CI fix request'));
+        }
+      } catch (error) {
+        toast.error(t('sessions.fixCiErrors.fetchError', 'Failed to load the failed CI checks'), {
+          description: getErrorMessage(error),
+        });
+      } finally {
+        setPrActionPendingSessionId((current) => (current === targetSessionId ? null : current));
+      }
+    }, [
+      captureSessionEvent,
+      dispatchPrompt,
+      executionTurnConfigOverrides,
+      isPrActionPending,
+      latestPrRepoFullName,
+      refreshActivePrCheckRuns,
+      session.id,
+      t,
+      workspaceDirty,
+    ]);
+
+    const handleMergePullRequest = useCallback(
+      async (method: GitHubMergeMethod) => {
+        captureSessionEvent('session/quick_action_selected', {
+          action_id: 'merge',
+          merge_method: method,
+          has_existing_pr: true,
+          workspace_dirty: workspaceDirty,
+        });
+        try {
+          await mergeActivePullRequest(method);
+        } catch (error) {
+          toast.error(t('sessions.prTab.mergeError', 'Failed to merge'), {
+            description: getErrorMessage(error),
+          });
+        }
+      },
+      [captureSessionEvent, mergeActivePullRequest, t, workspaceDirty]
+    );
+
+    const handleMarkReadyForReview = useCallback(async () => {
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'ready-for-review',
+        has_existing_pr: true,
+        workspace_dirty: workspaceDirty,
+      });
+      try {
+        await markActivePrReadyForReview();
+      } catch (error) {
+        const description =
+          error instanceof ReadyForReviewStillDraftError
+            ? t(
+                'sessions.prTab.readyForReviewStillDraft',
+                'GitHub is still reporting this pull request as a draft. Try again in a moment.'
+              )
+            : getErrorMessage(error);
+        toast.error(t('sessions.prTab.readyForReviewError', 'Failed to mark as ready for review'), {
+          description,
+        });
+      }
+    }, [captureSessionEvent, markActivePrReadyForReview, t, workspaceDirty]);
+
+    const effectivePrStatus = activePrData
+      ? derivePrStatusFromDetails(activePrData.pullRequest)
+      : (latestPr?.status ?? null);
+
+    // The compact `SessionMeta.pullRequests` status (`latestPr.status`) is only
+    // written by the CLI PR poller / webhook fan-out, so it can lag behind
+    // ready-for-review and merge transitions. Once live PR details load, they
+    // are the action bar's complete status truth so the action and status marker
+    // switch together without waiting for background reconciliation.
+    const effectiveLatestPr = useMemo(
+      () => (latestPr ? { ...latestPr, status: effectivePrStatus ?? latestPr.status } : latestPr),
+      [latestPr, effectivePrStatus]
+    );
+
+    const infoBarPrCiRuns = useMemo(
+      () => activePrData?.checkRuns.runs.map(mapGitHubCheckRunToPrCiRun),
+      [activePrData?.checkRuns.runs]
+    );
+    const handleOpenPrCiRun = useCallback((run: PrCiRun) => {
+      if (run.url) window.open(run.url, '_blank', 'noopener,noreferrer');
+    }, []);
+
+    const router = useRouter();
+    const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+    const scheduleRegistry = useSchedules();
+
+    // Presentation-only "opened by" provenance (MCP `lody_session_create`).
+    // Read from the already-loaded session meta cache, so it costs no extra
+    // document. `parentSessionId` children are excluded by the atom — they are
+    // child tabs / side chats and must keep their own semantics.
+    const openerSessionId = session.openedBySessionId ?? null;
+    const openerSessionMeta = useAtomValue(
+      sessionMetaAtomFamily(openerSessionId ? getSessionRoomId(openerSessionId) : '')
+    );
+    const openerRootSessionId = openerSessionId
+      ? (session.openedByRootSessionId ?? openerSessionMeta?.parentSessionId ?? openerSessionId)
+      : null;
+    const openerRootSessionMeta = useAtomValue(
+      sessionMetaAtomFamily(openerRootSessionId ? getSessionRoomId(openerRootSessionId) : '')
+    );
+    const openedSessions = useAtomValue(openedSessionsAtomFamily(session.id));
+    const openerNavigationTarget = useMemo(
+      () =>
+        resolveOpenedByNavigationTarget(session, {
+          metadataReady: docMetaCacheReady,
+          openerSession: openerSessionMeta,
+          rootSession: openerRootSessionMeta,
+        }),
+      [docMetaCacheReady, openerRootSessionMeta, openerSessionMeta, session]
+    );
+    const handleOpenRelatedSession = useCallback(
+      (target: SessionNavigationTarget & { workspaceId?: string }) => {
+        if (target.workspaceId && target.workspaceId !== workspaceId) {
+          openSessionDeepLink(target);
+          return;
+        }
+        onNavigateSession?.(target);
+      },
+      [onNavigateSession, workspaceId]
+    );
+    const openedByRelations = useMemo<SessionOpenedByMenuState | undefined>(() => {
+      const opened = openedSessions.map((item) => ({
+        sessionId: item.id,
+        title: (item.title ?? '').trim() || t('sessions.untitled', 'Untitled session'),
+        target: { sessionId: item.id },
+      }));
+      const openedBy = openerSessionId
+        ? {
+            sessionId: openerSessionId,
+            title:
+              (openerSessionMeta?.title ?? '').trim() ||
+              (docMetaCacheReady
+                ? t('sessions.openedBy.deletedSession', 'Deleted session')
+                : t('sessions.untitled', 'Untitled session')),
+            target: openerNavigationTarget,
+          }
+        : null;
+      if (!openedBy && opened.length === 0) return undefined;
+      return { openedBy, opened, onOpenSession: handleOpenRelatedSession };
+    }, [
+      handleOpenRelatedSession,
+      docMetaCacheReady,
+      openedSessions,
+      openerNavigationTarget,
+      openerSessionId,
+      openerSessionMeta?.title,
+      t,
+    ]);
+    const hasSessionRelations = useHasSessionRelations(session.id);
+    const openedByConversationStart = useMemo(() => {
+      const openedBy = openedByRelations?.openedBy;
+      if (!openedBy) return undefined;
+      const target = openedBy.target;
+      return (
+        <ConversationColumn {...stylex.props(styles.openedByColumn)}>
+          <SessionRelationCard
+            relation="opened-by"
+            label={t(
+              'sessions.openedBy.createdAutomaticallyBy',
+              'This session was automatically created by'
+            )}
+            sessionTitle={openedBy.title}
+            actionLabel={t('sessions.openedBy.backToOpener', 'Back to session')}
+            actionIcon={CornerLeftUp}
+            onAction={target ? () => openedByRelations.onOpenSession(target) : undefined}
+          />
+        </ConversationColumn>
+      );
+    }, [openedByRelations, t]);
+
+    const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
+      // The CI pill renders from live check runs, so the action gating must
+      // honor them too: whenever the pill shows "CI failed", the Fix CI Errors
+      // action has to be available even if the compact meta `s` hasn't caught
+      // up (e.g. the machine-side reconciler isn't running).
+      const liveCiFailed = infoBarPrCiRuns?.some((run) => run.status === 'failure') ?? false;
+      return resolveSessionInfoBarGitHubActionIds({
+        canShowGitHubActions,
+        canMutatePr: hasHostedGitHub,
+        hasExistingPr,
+        workspaceDirty,
+        workspaceUnpushed,
+        hasChanges,
+        isAgentBusy,
+        prCiState: liveCiFailed ? 'f' : latestPrState?.s,
+        prMergeState: latestPrState?.m,
+        prReadiness: deriveSessionPullRequestReadiness(latestPrState),
+        prStatus: effectivePrStatus,
+      }).map((actionId) => {
+        const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
+          actionId,
+          sessionDocReady
+        );
+        switch (actionId) {
+          case 'create-pr':
+            return {
+              id: actionId,
+              label: t('sessions.createPr', 'Create PR'),
+              onClick: handleCreatePr,
+              disabled: disabledForHydration,
+            };
+          case 'create-draft-pr':
+            return {
+              id: actionId,
+              label: t('sessions.createDraftPr', 'Create Draft PR'),
+              onClick: handleCreateDraftPr,
+              disabled: disabledForHydration,
+            };
+          case 'commit-and-push':
+            return {
+              id: actionId,
+              label: t('sessions.commitAndPush', 'Commit & Push'),
+              onClick: handleCommitAndPush,
+              disabled: disabledForHydration,
+            };
+          case 'resolve-conflicts':
+            return {
+              id: actionId,
+              label: t('sessions.resolveConflicts', 'Resolve Conflicts'),
+              onClick: () => void handleResolveConflicts(),
+              disabled: disabledForHydration || isResolvingConflicts,
+            };
+          case 'fix-ci-errors':
+            return {
+              id: actionId,
+              label: t('sessions.fixCiErrors', 'Fix CI Errors'),
+              onClick: () => void handleFixCiErrors(),
+              disabled: disabledForHydration || isPrActionPending,
+            };
+          case 'ready-for-review':
+            return {
+              id: actionId,
+              label: isActivePrMarkingReady
+                ? t('sessions.prTab.markingReadyForReview', 'Marking ready…')
+                : t('sessions.prTab.readyForReview', 'Ready for review'),
+              onClick: () => void handleMarkReadyForReview(),
+              disabled: activePrState !== 'ready' || isActivePrMarkingReady,
+            };
+          case 'merge':
+            return {
+              kind: 'merge' as const,
+              id: 'merge' as const,
+              method: preferredMergeMethod,
+              isMerging: isActivePrMerging,
+              disabled: activePrState !== 'ready',
+              onMerge: handleMergePullRequest,
+              onSelectMethod: setPreferredPrMergeMethod,
+            };
+          default: {
+            const unsupportedActionId: never = actionId;
+            throw new Error(`Unsupported Info Bar action: ${unsupportedActionId}`);
+          }
+        }
+      });
+    }, [
+      canShowGitHubActions,
+      hasHostedGitHub,
+      handleCommitAndPush,
+      handleCreateDraftPr,
+      handleCreatePr,
+      handleFixCiErrors,
+      handleMarkReadyForReview,
+      handleMergePullRequest,
+      handleResolveConflicts,
+      hasExistingPr,
+      effectivePrStatus,
+      infoBarPrCiRuns,
+      isAgentBusy,
+      isPrActionPending,
+      isResolvingConflicts,
+      latestPrState,
+      activePrState,
+      isActivePrMarkingReady,
+      preferredMergeMethod,
+      isActivePrMerging,
+      sessionDocReady,
+      t,
+      workspaceDirty,
+      workspaceUnpushed,
+      hasChanges,
+    ]);
+
+    // Bridge the "Resolve conflicts" action to the PR tab (a separate subtree).
+    // It is offerable exactly when the info bar would show it, so both buttons
+    // appear, disable, and disappear together.
+    const resolveConflictsAvailable = useMemo(
+      () => infoBarContextActions.some((action) => action.id === 'resolve-conflicts'),
+      [infoBarContextActions]
+    );
+    const setResolveConflictsAction = useSetAtom(resolveConflictsActionAtomFamily(session.id));
+    useEffect(() => {
+      setResolveConflictsAction({
+        run: () => void handleResolveConflicts(),
+        pending: !sessionDocReady || isResolvingConflicts,
+        available: resolveConflictsAvailable,
+      });
+      return () => setResolveConflictsAction(null);
+    }, [
+      setResolveConflictsAction,
+      handleResolveConflicts,
+      isResolvingConflicts,
+      resolveConflictsAvailable,
+      sessionDocReady,
+    ]);
+
+    useIosSimulatorPreviewRequest(
+      session.id,
+      session.iosSimulatorPreviewRequestId,
+      isVisible && !hideMessageArea && !isMobile && Boolean(onOpenIosSimulator),
+      onOpenIosSimulator
+    );
+
+    const headerBrowserSession =
+      browserActionSession === undefined ? session : browserActionSession;
+    // Agent-driven action: it appears only once the session actually has a
+    // preview target, i.e. after `lody_report_preview_candidate` reported a
+    // url+port (or a connection from an earlier report is still live). Showing
+    // it on every session promised a preview that did not exist.
+    const browserActionAvailable = Boolean(
+      onOpenBrowser &&
+      headerBrowserSession &&
+      hasReportedPreviewTarget({
+        candidateStatus: headerBrowserSession.previewCandidate?.status,
+        connectionStatus: headerBrowserSession.previewConnection?.status,
+      })
+    );
+
+    const handleOpenBrowser = useCallback(() => {
+      const browserSession = headerBrowserSession ?? session;
+      captureSessionEvent('session/quick_action_selected', {
+        action_id: 'browser',
+        preview_status:
+          browserSession.previewConnection?.status ??
+          browserSession.previewCandidate?.status ??
+          null,
+      });
+      onOpenBrowser?.();
+    }, [captureSessionEvent, headerBrowserSession, onOpenBrowser, session]);
+
+    const assistantQuickActions = useMemo<AssistantMessageAction[]>(() => {
+      const actions: AssistantMessageAction[] = [];
+
+      if (shouldShowProposedPlanDecisionPrompt) {
+        actions.push(
+          {
+            id: 'codex-implement-plan',
+            label: isProposedPlanDecisionPending
+              ? t('sessions.proposedPlanDecision.executing', 'Implementing plan...')
+              : t('sessions.proposedPlanDecision.execute', 'Implement plan'),
+            onClick: () => {
+              void handleExecuteProposedPlan();
+            },
+            disabled: !isProposedPlanDecisionReady || isProposedPlanDecisionPending,
+            icon: isProposedPlanDecisionPending ? SpinningLoaderIcon : Play,
+            tone: 'accent',
+          },
+          {
+            id: 'codex-continue-discussing',
+            label: t('sessions.proposedPlanDecision.continue', 'Continue discussing'),
+            onClick: handleContinueDiscussingProposedPlan,
+            disabled: isProposedPlanDecisionPending,
+            icon: MessageCircle,
+          }
+        );
+      }
+
+      // Identity matters downstream: this array invalidates the last assistant
+      // turn's cached virtual rows (view.tsx assistantTurnRowsCache), and the
+      // memo deps churn on every history change. Hand back a stable empty so
+      // the common no-actions case never busts that cache.
+      return actions.length > 0 ? actions : EMPTY_ASSISTANT_QUICK_ACTIONS;
+    }, [
+      handleContinueDiscussingProposedPlan,
+      handleExecuteProposedPlan,
+      isProposedPlanDecisionPending,
+      isProposedPlanDecisionReady,
+      shouldShowProposedPlanDecisionPrompt,
+      t,
+    ]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        addDocumentSelection: (selection) =>
+          inputAreaRef.current?.addDocumentSelection(selection) ?? false,
+        focusInput: () => {
+          inputAreaRef.current?.focusInput();
+        },
+        addCommentReference: (reference) => {
+          return inputAreaRef.current?.addCommentReference(reference) ?? false;
+        },
+        toggleCommentReference: (reference) => {
+          return inputAreaRef.current?.toggleCommentReference(reference) ?? false;
+        },
+        addVisualAnnotationReference: (reference) => {
+          return inputAreaRef.current?.addVisualAnnotationReference(reference) ?? false;
+        },
+        toggleVisualAnnotationReference: (reference) => {
+          return inputAreaRef.current?.toggleVisualAnnotationReference(reference) ?? false;
+        },
+        addAttachmentFiles: (files) => {
+          const inputArea = inputAreaRef.current;
+          if (!inputArea) return false;
+          inputArea.handleImageDrop(files);
+          return true;
+        },
+        copyConversationHistory: handleCopyConversationHistory,
+        getShareImageData: async () => {
+          if (!conversationView?.turnCount) return null;
+          return {
+            messages: collectConversationMessages(await conversationView.readAll()),
+            agentName: session.cliType === 'custom' ? sessionAgentConfig?.name : undefined,
+          };
+        },
+        startShareImageSelection: shareSelection.start,
+        cancelShareImageSelection: shareSelection.cancel,
+        openSearch,
+        getLastAssistantTurnId: () => lastCompletedAssistantMessageId,
+        insertSessionMention: (sessionId, options) => {
+          return inputAreaRef.current?.insertSessionMention(sessionId, options) ?? false;
+        },
+      }),
+      [
+        handleCopyConversationHistory,
+        shareSelection.start,
+        shareSelection.cancel,
+        lastCompletedAssistantMessageId,
+        openSearch,
+        session.cliType,
+        sessionAgentConfig?.name,
+        conversationView,
+      ]
+    );
+
+    const [prevSessionIdForActionReset, setPrevSessionIdForActionReset] = useState(session.id);
+    if (prevSessionIdForActionReset !== session.id) {
+      setPrevSessionIdForActionReset(session.id);
+      setInputActionState('ready');
+      directDispatchInFlightRef.current = false;
+      previousStatusTypeRef.current = undefined;
+      pendingUserInterruptRef.current = false;
+      permissionRequestStateRef.current = new Map();
+      setPendingGoalCommand(null);
+    }
+
+    useEffect(() => {
+      const dispatchWaitStatusType = liveSessionStatus?.type ?? null;
+      if (inputActionState !== 'dispatching') {
+        directDispatchInFlightRef.current = false;
+        return undefined;
+      }
+
+      if (isSessionWorking) {
+        setInputActionState('ready');
+        return undefined;
+      }
+
+      const timeoutId = window.setTimeout(() => {
+        captureSessionEvent('session/message_dispatch_wait_timeout', {
+          timeout_ms: DISPATCHING_TIMEOUT_MS,
+          status_type: dispatchWaitStatusType,
+        });
+        setInputActionState('ready');
+      }, DISPATCHING_TIMEOUT_MS);
+
+      return () => window.clearTimeout(timeoutId);
+    }, [captureSessionEvent, inputActionState, isSessionWorking, liveSessionStatus]);
+
+    useEffect(() => {
+      if (hideMessageArea) return undefined;
+      const previousStatusType = previousStatusTypeRef.current;
+      const currentStatusType = session.status?.type;
+
+      const transitionedToIdle =
+        isTrackableRunningStatusType(previousStatusType) && currentStatusType === 'idle';
+
+      if (transitionedToIdle) {
+        if (pendingUserInterruptRef.current) {
+          trackUserInterruptEnd();
+        }
+        pendingUserInterruptRef.current = false;
+      }
+
+      previousStatusTypeRef.current = currentStatusType;
+      return undefined;
+    }, [hideMessageArea, session.status?.type, trackUserInterruptEnd]);
+
+    // Permission funnel (spec §5.5): emit shown/responded by diffing the set of
+    // tool-call permission requests in history. A request seen without an outcome
+    // emits `_shown`; the same request later carrying an outcome emits
+    // `_responded` with the local wait_ms. An outcome that appears for a request
+    // we never saw pending is treated as resolved elsewhere and never surfaced
+    // a card to this client.
+    useEffect(() => {
+      if (hideMessageArea) return undefined;
+      const scanned = permissionRequestsFromFacts(turnFacts.ordered);
+      if (scanned.length === 0) return undefined;
+      const state = permissionRequestStateRef.current;
+
+      for (const entry of scanned) {
+        const tracked = state.get(entry.requestId);
+        if (!tracked) {
+          if (entry.hasOutcome) {
+            state.set(entry.requestId, {
+              shownAtMs: getPerformanceNowMs(),
+              requestKind: entry.requestKind,
+              toolKind: entry.toolKind,
+              responded: true,
+            });
+            continue;
+          }
+          capturePostHogEvent(postHog, 'session/permission_request_shown', {
+            ...sessionAnalyticsProperties,
+            request_kind: entry.requestKind,
+            tool_kind: entry.toolKind,
+          });
+          state.set(entry.requestId, {
+            shownAtMs: getPerformanceNowMs(),
+            requestKind: entry.requestKind,
+            toolKind: entry.toolKind,
+            responded: false,
+          });
+          continue;
+        }
+
+        if (entry.hasOutcome && !tracked.responded) {
+          tracked.responded = true;
+          const outcome: AnalyticsOutcome = entry.decision === 'allow' ? 'success' : 'blocked';
+          capturePostHogOutcome(postHog, 'session/permission_request_responded', outcome, {
+            ...sessionAnalyticsProperties,
+            request_kind: tracked.requestKind,
+            tool_kind: tracked.toolKind,
+            decision: entry.decision,
+            wait_ms: getDurationSinceMs(tracked.shownAtMs),
+          });
+        }
+      }
+      return undefined;
+    }, [hideMessageArea, postHog, sessionAnalyticsProperties, turnFacts.ordered]);
+
+    const handleStop = useCallback(async () => {
+      if (!workspaceId) {
+        captureSessionEvent('session/stop_blocked', {
+          reason: 'missing_workspace',
+        });
+        toast.error(t('sessions.stopError'));
+        return;
+      }
+
+      const goalToPause = isGoalActive && canPauseGoal ? latestGoal : null;
+      const goalTurnId = goalToPause?.turnId?.trim() || null;
+      const turnIdToCancel = activeAssistantTurnId ?? goalTurnId;
+
+      if (goalToPause) {
+        setInputActionState('ready');
+        captureSessionEvent('session/goal_pause_requested', {
+          goal_thread_id: goalToPause.threadId,
+          cancel_turn_id: turnIdToCancel,
+        });
+      }
+
+      if (!turnIdToCancel) {
+        if (goalToPause) {
+          await handleGoalCommand('pause', goalToPause, { showPending: false });
+          return;
+        }
+        captureSessionEvent('session/stop_blocked', {
+          reason: 'missing_active_turn',
+        });
+        toast.error(t('sessions.stopError'));
+        return;
+      }
+
+      setInputActionState('ready');
+      pendingUserInterruptRef.current = true;
+      const stopAnalyticsProperties = {
+        active_assistant_turn_id: activeAssistantTurnId ?? null,
+        cancel_turn_id: turnIdToCancel,
+        goal_thread_id: goalToPause?.threadId ?? null,
+      };
+      const stopStartedAtMs = getPerformanceNowMs();
+      try {
+        await requestSessionCancel(session.id, turnIdToCancel);
+        // The request helper resolved; this does not acknowledge a stopped turn.
+        captureSessionEvent('session/stop_request_succeeded', {
+          ...stopAnalyticsProperties,
+          duration_ms: getDurationSinceMs(stopStartedAtMs),
+        });
+      } catch (error) {
+        console.error('Failed to request session cancel', error);
+        pendingUserInterruptRef.current = false;
+        captureSessionEvent('session/stop_request_failed', {
+          ...stopAnalyticsProperties,
+          duration_ms: getDurationSinceMs(stopStartedAtMs),
+          error_name: error instanceof Error ? error.name : typeof error,
+          error_message: getErrorMessage(error),
+        });
+        toast.error(t('sessions.stopError'), { description: getErrorMessage(error) });
+        return;
+      }
+
+      // Cancel first so Stop stays immediate; the pause that follows is an
+      // out-of-band control request and no longer waits for a free prompt slot.
+      if (goalToPause) {
+        await handleGoalCommand('pause', goalToPause, { showPending: false });
+      }
+    }, [
+      activeAssistantTurnId,
+      canPauseGoal,
+      captureSessionEvent,
+      handleGoalCommand,
+      isGoalActive,
+      latestGoal,
+      requestSessionCancel,
+      session.id,
+      t,
+      workspaceId,
+    ]);
+
+    const handleInterruptAndSend = useCallback(
+      async (item: MessageQueueItem) => {
+        if (isExternalHistoryRefreshing) {
+          captureSessionEvent('session/queue_interrupt_blocked', {
+            reason: 'external_history_syncing',
+            queue_item_id: item.$cid,
+          });
+          return;
+        }
+        if (!workspaceId || !activeAssistantTurnId) {
+          captureSessionEvent('session/queue_interrupt_blocked', {
+            reason: !workspaceId ? 'missing_workspace' : 'missing_active_turn',
+            queue_item_id: item.$cid,
+          });
+          toast.error(t('sessions.interruptFailed', 'Failed to interrupt current task'));
+          return;
+        }
+        setInputActionState('ready');
+        pendingUserInterruptRef.current = true;
+        try {
+          await requestSessionCancel(session.id, activeAssistantTurnId);
+          captureSessionEvent('session/queue_interrupt_succeeded', {
+            queue_item_id: item.$cid,
+            active_assistant_turn_id: activeAssistantTurnId,
+          });
+        } catch (error) {
+          console.error('Failed to interrupt for queued message', error);
+          pendingUserInterruptRef.current = false;
+          captureSessionEvent('session/queue_interrupt_failed', {
+            queue_item_id: item.$cid,
+            active_assistant_turn_id: activeAssistantTurnId,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.interruptFailed', 'Failed to interrupt current task'), {
+            description: getErrorMessage(error),
+          });
+        }
+      },
+      [
+        activeAssistantTurnId,
+        captureSessionEvent,
+        isExternalHistoryRefreshing,
+        requestSessionCancel,
+        session.id,
+        t,
+        workspaceId,
+      ]
+    );
+
+    const handleNativeSteerQueuedMessage = useCallback(
+      async (item: MessageQueueItem) => {
+        if (isExternalHistoryRefreshing || !activeAssistantTurnId) {
+          return;
+        }
+        if (steeringQueueItemIdsRef.current.has(item.$cid)) {
+          return;
+        }
+        steeringQueueItemIdsRef.current.add(item.$cid);
+        try {
+          const inputConfig = normalizeSessionTurnInputConfig(item.acpSessionConfig);
+          if (!inputConfig) {
+            throw new Error('Queued message input config is invalid');
+          }
+          const inputBlocks = normalizeSessionInputBlocks(
+            inputConfig.inputBlocks,
+            inputConfig.prompt ?? item.task
+          );
+          const pendingHistoryEntry = buildDraftUserHistoryEntry({
+            userId: item.userId,
+            inputBlocks,
+            timestamp: item.timestamp,
+            inputConfig,
+            status: 'pending_apply',
+          });
+          if (!pendingHistoryEntry) {
+            throw new Error('Queued message is empty');
+          }
+          const queuedUserTurnId = item.userTurnId?.trim() || `queued-${item.$cid}`;
+          // History first, then the queue row: the input is never absent from both.
+          const { entry: historyEntry } = await addSessionHistory(
+            { ...pendingHistoryEntry, id: queuedUserTurnId },
+            { guideExpectedTurnId: activeAssistantTurnId }
+          );
+          await removeMessageQueueItem(item.$cid);
+          trackMessageSend(historyEntry.id);
+          touchSessionActivity(session.id).catch((error: unknown) => {
+            console.warn('Failed to update session activity for steer', error);
+          });
+          const applied = await guideHistoryEntry(historyEntry.id, activeAssistantTurnId);
+          captureSessionEvent('session/queue_guide_result', {
+            queue_item_id: item.$cid,
+            active_assistant_turn_id: activeAssistantTurnId,
+            applied,
+          });
+        } catch (error) {
+          console.error('Failed to guide with queued message', error);
+          captureSessionEvent('session/queue_guide_failed', {
+            queue_item_id: item.$cid,
+            active_assistant_turn_id: activeAssistantTurnId,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.sendError'), {
+            description: getErrorMessage(error),
+          });
+        } finally {
+          steeringQueueItemIdsRef.current.delete(item.$cid);
+        }
+      },
+      [
+        activeAssistantTurnId,
+        addSessionHistory,
+        captureSessionEvent,
+        guideHistoryEntry,
+        isExternalHistoryRefreshing,
+        removeMessageQueueItem,
+        session.id,
+        t,
+        touchSessionActivity,
+        trackMessageSend,
+      ]
+    );
+
+    const handleSteerQueuedMessage = useCallback(
+      async (item: MessageQueueItem) => {
+        // Interrupt-and-send always runs the queue head next, so it is only a
+        // valid steer substitute for the first item. Later items are steerable
+        // exclusively through native acknowledged steering.
+        if (messageQueue[0]?.$cid !== item.$cid && !nativeSteerAvailable) {
+          return;
+        }
+        if (nativeSteerAvailable) {
+          await handleNativeSteerQueuedMessage(item);
+          return;
+        }
+        await handleInterruptAndSend(item);
+      },
+      [handleInterruptAndSend, handleNativeSteerQueuedMessage, messageQueue, nativeSteerAvailable]
+    );
+
+    const handleReorderQueueItem = useCallback(
+      async (activeCid: string, overCid: string) => {
+        const startedAtMs = getPerformanceNowMs();
+        try {
+          await reorderMessageQueueItem(activeCid, overCid);
+          captureSessionEvent('session/queue_item_reordered', {
+            duration_ms: getDurationSinceMs(startedAtMs),
+            queue_item_id: activeCid,
+            over_queue_item_id: overCid,
+          });
+        } catch (error) {
+          console.error('Failed to reorder queued message', error);
+          captureSessionEvent('session/queue_item_reorder_failed', {
+            duration_ms: getDurationSinceMs(startedAtMs),
+            queue_item_id: activeCid,
+            over_queue_item_id: overCid,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.queueReorderError', 'Failed to reorder messages'), {
+            description: getErrorMessage(error),
+          });
+          throw error;
+        }
+      },
+      [captureSessionEvent, reorderMessageQueueItem, t]
+    );
+
+    const handleStartQueueItemEdit = useCallback(
+      async (item: MessageQueueItem) => {
+        const isFirstItem = messageQueue[0]?.$cid === item.$cid;
+        try {
+          captureSessionEvent('session/queue_item_edit_started', {
+            queue_item_id: item.$cid,
+            is_first_queue_item: isFirstItem,
+          });
+          await updateMessageQueueItem(item.$cid, (current) =>
+            current.isEditing
+              ? current
+              : { ...current, isEditing: true, editingStartedAt: getServerNow() }
+          );
+          if (isFirstItem) {
+            await waitUntilSynced();
+          }
+        } catch (error) {
+          console.error('Failed to start editing queued message', error);
+          captureSessionEvent('session/queue_item_edit_start_failed', {
+            queue_item_id: item.$cid,
+            is_first_queue_item: isFirstItem,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.queueEditError', 'Failed to edit message'), {
+            description: getErrorMessage(error),
+          });
+          throw error;
+        }
+      },
+      [captureSessionEvent, messageQueue, t, updateMessageQueueItem, waitUntilSynced]
+    );
+
+    const handleCancelQueueItemEdit = useCallback(
+      async (item: MessageQueueItem) => {
+        const isFirstItem = messageQueue[0]?.$cid === item.$cid;
+        try {
+          await updateMessageQueueItem(item.$cid, (current) =>
+            current.isEditing
+              ? { ...current, isEditing: false, editingStartedAt: undefined }
+              : current
+          );
+          if (isFirstItem) {
+            await waitUntilSynced();
+          }
+          captureSessionEvent('session/queue_item_edit_cancelled', {
+            queue_item_id: item.$cid,
+            is_first_queue_item: isFirstItem,
+          });
+        } catch (error) {
+          console.error('Failed to cancel queued message edit', error);
+          captureSessionEvent('session/queue_item_edit_cancel_failed', {
+            queue_item_id: item.$cid,
+            is_first_queue_item: isFirstItem,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.queueEditError', 'Failed to edit message'), {
+            description: getErrorMessage(error),
+          });
+          throw error;
+        }
+      },
+      [captureSessionEvent, messageQueue, t, updateMessageQueueItem, waitUntilSynced]
+    );
+
+    const handleSaveQueueItemEdit = useCallback(
+      async (item: MessageQueueItem, task: string) => {
+        const isFirstItem = messageQueue[0]?.$cid === item.$cid;
+        try {
+          await updateMessageQueueItem(item.$cid, (current) =>
+            buildEditedMessageQueueItem(
+              current,
+              task,
+              t('sessions.messageQueue.imageOnly', '[Image message]')
+            )
+          );
+          if (isFirstItem) {
+            await waitUntilSynced();
+          }
+          captureSessionEvent('session/queue_item_edit_saved', {
+            queue_item_id: item.$cid,
+            is_first_queue_item: isFirstItem,
+          });
+        } catch (error) {
+          console.error('Failed to save queued message edit', error);
+          captureSessionEvent('session/queue_item_edit_save_failed', {
+            queue_item_id: item.$cid,
+            is_first_queue_item: isFirstItem,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.queueEditError', 'Failed to edit message'), {
+            description: getErrorMessage(error),
+          });
+          throw error;
+        }
+      },
+      [captureSessionEvent, messageQueue, t, updateMessageQueueItem, waitUntilSynced]
+    );
+
+    const handleRemoveQueueItem = useCallback(
+      async (itemId: string) => {
+        try {
+          await removeMessageQueueItem(itemId);
+          captureSessionEvent('session/queue_item_removed', {
+            queue_item_id: itemId,
+          });
+        } catch (error) {
+          console.error('Failed to remove queued message', error);
+          captureSessionEvent('session/queue_item_remove_failed', {
+            queue_item_id: itemId,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: getErrorMessage(error),
+          });
+          toast.error(t('sessions.queueRemoveError', 'Failed to remove message'), {
+            description: getErrorMessage(error),
+          });
+        }
+      },
+      [captureSessionEvent, removeMessageQueueItem, t]
+    );
+
+    const shouldHideHeader = hideHeader;
+
+    const prBadge =
+      canShowGitHubActions && latestPr ? (
+        <PullRequestBadge pr={latestPr} size="md" onOpenTab={prLinkHandler} />
+      ) : null;
+
+    const localProjectId = useMemo(() => {
+      const rawSessionProject = session.project;
+      if (!rawSessionProject || rawSessionProject.kind !== 'local') {
+        return null;
+      }
+      if (typeof rawSessionProject.localProjectId !== 'string') {
+        return null;
+      }
+      const trimmed = rawSessionProject.localProjectId.trim();
+      return trimmed ? (trimmed as LocalProjectId) : null;
+    }, [session.project]);
+
+    const localProjectRootPath = useMemo(() => {
+      if (!isLocalSession || !localProjectId) {
+        return null;
+      }
+      const rawPath = sessionMachineLocalProjects[localProjectId]?.rootPath;
+      if (typeof rawPath !== 'string') {
+        return null;
+      }
+      const trimmed = rawPath.trim();
+      return trimmed || null;
+    }, [isLocalSession, localProjectId, sessionMachineLocalProjects]);
+
+    const worktreePath = useMemo(() => {
+      if (!isLocalSession || !session.isWorktree) return null;
+      return resolveSessionWorkspacePath({
+        sessionId: session.id,
+        ownerSessionId: session.parentSessionId,
+        isWorktree: true,
+        dotlodyPath: machineDotlodyPath,
+        localProjectRootPath,
+        repoFullName,
+      });
+    }, [
+      isLocalSession,
+      localProjectRootPath,
+      machineDotlodyPath,
+      repoFullName,
+      session.id,
+      session.isWorktree,
+      session.parentSessionId,
+    ]);
+    const handleFilePathClick = useStableCallback((filePath: string) => {
+      onFilePathClick?.(filePath);
+    });
+    const handleOpenHtmlAttachment = useStableCallback((file: SessionFilePayload): boolean => {
+      const action = resolveSessionHtmlAttachmentAction({
+        isLocalSession,
+        sourcePath: file.sourcePath,
+        connectionStatus: session.previewConnection?.status,
+        candidateStatus: session.previewCandidate?.status,
+      });
+      switch (action.kind) {
+        case 'open-local-file':
+          if (!onOpenHtmlFile) return false;
+          onOpenHtmlFile(action.sourcePath);
+          return true;
+        case 'open-existing-browser':
+          if (!onOpenExistingBrowser) return false;
+          onOpenExistingBrowser();
+          return true;
+        case 'confirm-reported-port':
+          if (!onOpenBrowser) return false;
+          remotePortAllowedRef.current = false;
+          setPendingRemoteHtmlFile({ sessionId: session.id, fileName: file.fileName });
+          return true;
+        case 'fallback':
+          return false;
+      }
+      return false;
+    });
+    const openInIdeTarget = useMemo(
+      () =>
+        resolveSessionOpenInIdePathTarget({
+          worktreePath,
+          localProjectRootPath,
+        }),
+      [localProjectRootPath, worktreePath]
+    );
+    const openInIdePath = openInIdeTarget?.path ?? null;
+    const openInIdePathSource = openInIdeTarget?.source ?? null;
+    const resolveOpenInIdePath = useCallback(async (): Promise<string | null> => {
+      return openInIdePath;
+    }, [openInIdePath]);
+
+    const [pathLauncherPreference, setPathLauncherPreference] = useState(
+      readStoredPathLauncherPreference
+    );
+    useEffect(() => {
+      if (typeof window === 'undefined') return undefined;
+
+      const refreshPreference = () => {
+        setPathLauncherPreference(readStoredPathLauncherPreference());
+      };
+      const handleStorage = (event: StorageEvent) => {
+        if (event.key === PATH_LAUNCHER_PREFERENCE_STORAGE_KEY) {
+          refreshPreference();
+        }
+      };
+
+      window.addEventListener(PATH_LAUNCHER_PREFERENCE_CHANGED_EVENT, refreshPreference);
+      window.addEventListener('storage', handleStorage);
+      return () => {
+        window.removeEventListener(PATH_LAUNCHER_PREFERENCE_CHANGED_EVENT, refreshPreference);
+        window.removeEventListener('storage', handleStorage);
+      };
+    }, []);
+
+    const isElectronRendererForPathLaunch =
+      typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
+    const electronPathLauncherPlatform =
+      typeof window !== 'undefined' ? window.__LODY_PLATFORM__?.os : undefined;
+    const launcherCandidates = useMemo(
+      () =>
+        getAvailablePathLauncherOptions({
+          customLaunchers: pathLauncherPreference.customLaunchers,
+          isElectron: isElectronRendererForPathLaunch,
+          platform: electronPathLauncherPlatform,
+        }),
+      [
+        electronPathLauncherPlatform,
+        isElectronRendererForPathLaunch,
+        pathLauncherPreference.customLaunchers,
+      ]
+    );
+    const [availableLauncherIds, setAvailableLauncherIds] = useState(new Set<string>());
+    useEffect(() => {
+      if (!isElectronRendererForPathLaunch || !openInIdePath) {
+        setAvailableLauncherIds(new Set());
+        return undefined;
+      }
+      const services = getIpcServices();
+      if (!services) return undefined;
+
+      let cancelled = false;
+      const launchers = buildPathLauncherProbes(
+        launcherCandidates,
+        openInIdePath,
+        electronPathLauncherPlatform
+      );
+      void services.app
+        .probePathLaunchers({
+          launchers,
+        })
+        .then(
+          (result) => {
+            if (!cancelled) {
+              setAvailableLauncherIds(new Set(result.availableIds));
+            }
+          },
+          () => {
+            // A failed probe must not advertise launchers whose presence could
+            // not be established.
+            if (!cancelled) setAvailableLauncherIds(new Set());
+          }
+        );
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      launcherCandidates,
+      electronPathLauncherPlatform,
+      isElectronRendererForPathLaunch,
+      openInIdePath,
+    ]);
+    const pathLauncherOptions = useMemo(
+      () =>
+        launcherCandidates.filter((launcher) =>
+          availableLauncherIds.has(getPathLauncherId(launcher))
+        ),
+      [availableLauncherIds, launcherCandidates]
+    );
+    const shouldShowOpenInIdeButton = Boolean(openInIdePath) && pathLauncherOptions.length > 0;
+    const selectedPathLauncher = useMemo(
+      () =>
+        resolveSelectedPathLauncher(pathLauncherPreference.selectedLauncherId, pathLauncherOptions),
+      [pathLauncherOptions, pathLauncherPreference.selectedLauncherId]
+    );
+    const SelectedPathLauncherIcon = getPathLauncherIcon(selectedPathLauncher);
+
+    const persistSelectedPathLauncher = useCallback(
+      (launcherId: string) => {
+        const nextPreference = { ...pathLauncherPreference, selectedLauncherId: launcherId };
+        setPathLauncherPreference(nextPreference);
+        writeStoredPathLauncherPreference(nextPreference);
+      },
+      [pathLauncherPreference]
+    );
+
+    const launchPathWithLauncher = useCallback(
+      async (launcher: PathLauncherOption, analyticsEvent: string) => {
+        const path = await resolveOpenInIdePath();
+        if (!path) return;
+
+        const launcherId = getPathLauncherId(launcher);
+        try {
+          const request = buildPathLauncherLaunchInput(
+            launcher,
+            path,
+            electronPathLauncherPlatform
+          );
+          const analyticsProperties = {
+            // Custom launcher ids are random uuids, so collapse them to a single
+            // `custom` value to keep `ide_id` low-cardinality in analytics;
+            // `launcher_kind` already distinguishes builtin vs custom.
+            ide_id: launcher.kind === 'custom' ? 'custom' : launcherId,
+            launcher_kind: launcher.kind,
+            launch_method: request.kind,
+            path_source: openInIdePathSource,
+          };
+          captureSessionEvent(analyticsEvent, analyticsProperties);
+
+          // Launchers run entirely through the desktop bridge now (CLI spawn with
+          // native protocol fallbacks); web no longer probes local apps.
+          if (!getIpcServices()) {
+            captureSessionEvent('session/open_in_ide_failed', {
+              ...analyticsProperties,
+              reason: 'native_bridge_unavailable',
+            });
+            toast.error(
+              t(
+                'sessions.pathLaunchUnsupported',
+                'This launcher is only available in the desktop app'
+              )
+            );
+            return;
+          }
+
+          const result = await getIpcServices()!.app.launchLocalPath(request);
+          if (!result.launched) {
+            captureSessionEvent('session/open_in_ide_failed', {
+              ...analyticsProperties,
+              reason: result.error,
+            });
+            toast.error(t('sessions.pathLaunchFailed', 'Failed to open path'));
+          }
+        } catch (error) {
+          captureSessionEvent('session/open_in_ide_failed', {
+            ide_id: launcher.kind === 'custom' ? 'custom' : launcherId,
+            launcher_kind: launcher.kind,
+            path_source: openInIdePathSource,
+            reason: getErrorMessage(error),
+          });
+          toast.error(t('sessions.pathLaunchFailed', 'Failed to open path'));
+        }
+      },
+      [
+        captureSessionEvent,
+        electronPathLauncherPlatform,
+        openInIdePathSource,
+        resolveOpenInIdePath,
+        t,
+      ]
+    );
+
+    const handleSelectPathLauncher = useCallback(
+      async (launcher: PathLauncherOption) => {
+        persistSelectedPathLauncher(getPathLauncherId(launcher));
+        await launchPathWithLauncher(launcher, 'session/open_in_ide_selected');
+      },
+      [launchPathWithLauncher, persistSelectedPathLauncher]
+    );
+
+    const handleOpenInIde = useCallback(() => {
+      void launchPathWithLauncher(selectedPathLauncher, 'session/open_in_ide_clicked');
+    }, [launchPathWithLauncher, selectedPathLauncher]);
+
+    const handleCopyPath = useCallback(async () => {
+      const path = await resolveOpenInIdePath();
+      if (!path) {
+        captureSessionEvent('session/path_copy_failed', {
+          reason: 'missing_path',
+        });
+        toast.error(t('sessions.pathCopyFailed', 'Failed to copy path'));
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(path);
+        captureSessionEvent('session/path_copied', {
+          path_source: openInIdePathSource,
+        });
+      } catch {
+        captureSessionEvent('session/path_copy_failed', {
+          reason: 'clipboard_error',
+        });
+        toast.error(t('sessions.pathCopyFailed', 'Failed to copy path'));
+      }
+    }, [captureSessionEvent, openInIdePathSource, resolveOpenInIdePath, t]);
+
+    const handleOpenPathLauncherSettings = useCallback(() => {
+      captureSessionEvent('session/open_in_ide_manage_clicked');
+      openSettings('preferences');
+    }, [captureSessionEvent, openSettings]);
+
+    const handleCopySessionLink = useCallback(async () => {
+      try {
+        if (!workspaceId) throw new Error('Workspace is not ready');
+        await navigator.clipboard.writeText(
+          buildSessionLink({ sessionId: session.id, workspaceId })
+        );
+        captureSessionEvent('session/share_link_copied');
+        toast.success(t('sessions.urlCopied', 'Session URL copied to clipboard'));
+      } catch {
+        captureSessionEvent('session/share_link_copy_failed');
+        toast.error(t('sessions.shareFailed', 'Unable to share link'));
+      }
+    }, [captureSessionEvent, t, session.id, workspaceId]);
+
+    const headerGitHubActions = headerActionsSlot !== undefined ? headerActionsSlot : prBadge;
+
+    const shouldReplaceComposerWithPermission = hasPendingPermissionRequest(
+      liveSessionStatus ?? undefined,
+      permissionSessionHistory
+    );
+
+    /* Shared header pieces used by both header variants. */
+    const headerLauncherActions = (
+      <>
+        {shouldShowOpenInIdeButton && isElectronRendererForPathLaunch && (
+          <div {...stylex.props(styles.headerPills)}>
+            <button
+              type="button"
+              {...stylex.props(styles.headerLauncher, styles.headerLauncherPrimary)}
+              onClick={handleOpenInIde}
+            >
+              <SelectedPathLauncherIcon {...stylex.props(styles.menuIcon)} />
+              <span {...stylex.props(styles.headerLauncherLabel)}>
+                {selectedPathLauncher.label}
+              </span>
+            </button>
+            <Menu.Root>
+              <Menu.Trigger
+                render={
+                  <button
+                    type="button"
+                    {...stylex.props(styles.headerLauncher, styles.headerLauncherSelect)}
+                    aria-label={t('sessions.selectPathLauncher', 'Select launcher')}
+                  >
+                    <ChevronDown {...stylex.props(styles.menuCopyIcon)} />
+                  </button>
+                }
+              />
+              <Menu.Content align="end">
+                <Menu.RadioGroup
+                  value={getPathLauncherId(selectedPathLauncher)}
+                  onValueChange={(launcherId) => {
+                    const target = pathLauncherOptions.find(
+                      (option) => getPathLauncherId(option) === launcherId
+                    );
+                    if (target) void handleSelectPathLauncher(target);
+                  }}
+                >
+                  {pathLauncherOptions.map((launcher) => {
+                    const launcherId = getPathLauncherId(launcher);
+                    const LauncherIcon = getPathLauncherIcon(launcher);
+                    return (
+                      <Menu.RadioItem
+                        key={launcherId}
+                        value={launcherId}
+                        icon={LauncherIcon}
+                        indicator="check"
+                        indicatorSide="end"
+                      >
+                        {launcher.label}
+                      </Menu.RadioItem>
+                    );
+                  })}
+                </Menu.RadioGroup>
+                <Menu.Separator />
+                {ACTION_OPTIONS.map((action) => (
+                  <Menu.Item
+                    key={action.id}
+                    icon={action.Icon}
+                    onClick={
+                      action.id === 'copy-path'
+                        ? () => {
+                            void handleCopyPath();
+                          }
+                        : undefined
+                    }
+                  >
+                    {t('sessions.copyPath', action.label)}
+                  </Menu.Item>
+                ))}
+                {isElectronRendererForPathLaunch && (
+                  <Menu.Item icon={Plus} onClick={handleOpenPathLauncherSettings}>
+                    {t('sessions.managePathLaunchers', 'Add more…')}
+                  </Menu.Item>
+                )}
+              </Menu.Content>
+            </Menu.Root>
+          </div>
+        )}
+      </>
+    );
+    const toolbarActions = toolbar?.actions;
+    const headerSharing = toolbarActions ? toolbarActions.sharing : sharing;
+    const headerShareWithTeam = toolbarActions ? toolbarActions.onShareWithTeam : onShareWithTeam;
+    const headerShareAsImage = toolbarActions ? toolbarActions.onShareAsImage : onShareAsImage;
+    const headerCopyConversation = toolbarActions
+      ? toolbarActions.onCopyConversationHistory
+      : hideMessageArea && onCopyConversationHistoryExternal
+        ? onCopyConversationHistoryExternal
+        : handleCopyConversationHistory;
+    const headerMenuNode = (
+      <SessionHeaderMenu
+        key={`${workspaceId}:${session.id}`}
+        onOpenPublicShare={
+          publicShareWorkspaceId ? () => setPublicShareSessionId(session.id) : undefined
+        }
+        session={session}
+        localProjectMeta={resolvedLocalProjectMeta}
+        workspacePath={sessionWorkspacePath}
+        machineName={sessionMachine?.name}
+        onCopyConversationHistory={headerCopyConversation}
+        onCopyUrl={() => {
+          void handleCopySessionLink();
+        }}
+        sharing={headerSharing}
+        onShareWithTeam={headerShareWithTeam}
+        onShareAsImage={headerShareAsImage}
+        onOpenSearch={
+          toolbarActions
+            ? toolbarActions.onOpenSearch
+            : hideMessageArea
+              ? onOpenSearchExternal
+              : openSearch
+        }
+        onFork={
+          toolbarActions
+            ? toolbarActions.onForkSession
+            : canForkFromMenu
+              ? handleForkFromMenu
+              : undefined
+        }
+        isForking={
+          toolbarActions
+            ? toolbarActions.forkingAssistantMessageId != null
+            : forkingAssistantMessageId != null
+        }
+        forkWorktreeAvailability={
+          toolbarActions ? toolbarActions.forkWorktreeAvailability : forkWorktreeAvailability
+        }
+        onForkMenuOpen={
+          toolbarActions ? toolbarActions.onForkWorktreeMenuOpen : onForkWorktreeMenuOpen
+        }
+        onRename={
+          toolbarActions
+            ? toolbarActions.onRequestRename
+            : headerVariant === 'toolbar'
+              ? onRequestRename
+              : () => {
+                  setRenameDialogTarget({
+                    sessionId: session.id,
+                    initialTitle: session.title ?? '',
+                  });
+                }
+        }
+        owner={ownerMenuState}
+        openedByRelations={openedByRelations}
+        onArchive={toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession}
+        onRestore={toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession}
+        onDelete={toolbarActions ? toolbarActions.onDeleteSession : onDeleteSession}
+        openInIde={
+          shouldShowOpenInIdeButton && isElectronRendererForPathLaunch
+            ? {
+                options: pathLauncherOptions,
+                selected: selectedPathLauncher,
+                onOpen: handleOpenInIde,
+                onSelect: (launcher) => {
+                  void handleSelectPathLauncher(launcher);
+                },
+              }
+            : undefined
+        }
+        t={t}
+      />
+    );
+    // One header control carries both access axes. It survives an absent
+    // `sharing` — a solo workspace resolves no team visibility but can still
+    // publish — and an absent editor, which is the local build.
+    const headerPublicShare = publicShareWorkspaceId
+      ? {
+          status: publicShareStatus,
+          // The panel hosts the editor itself; the `⋯` menu's "Share" still opens the dialog.
+          renderEditor: ({ onClose, onBusyChange }: SessionShareEditorContext) => (
+            <SessionShareEditorPanel
+              workspaceId={publicShareWorkspaceId}
+              session={session}
+              onClose={onClose}
+              onBusyChange={onBusyChange}
+            />
+          ),
+        }
+      : undefined;
+    // What leaves the conversation: the same handlers as the `⋯` menu's Copy
+    // submenu and "Share as image…". Path and base branch describe the working
+    // directory, not the conversation, so they stay in `⋯` only.
+    const headerExportActions: SessionAccessAction[] = [
+      {
+        id: 'copy-markdown',
+        label: t('sessions.copyAsMarkdown', 'Copy as Markdown'),
+        icon: Copy,
+        onSelect: () => headerCopyConversation?.(),
+      },
+      ...(headerShareAsImage
+        ? [
+            {
+              id: 'share-image',
+              label: t('sessions.shareAsImage', 'Share as image…'),
+              icon: Image,
+              onSelect: headerShareAsImage,
+            },
+          ]
+        : []),
+    ];
+    const headerAccessNode =
+      !isMobile && (headerSharing || headerPublicShare) ? (
+        <div {...stylex.props(styles.headerPills)}>
+          <SessionAccessControl
+            state={headerSharing}
+            onShareWithTeam={headerShareWithTeam}
+            publicShare={headerPublicShare}
+            onCopyLink={handleCopySessionLink}
+            exportActions={headerExportActions}
+          />
+        </div>
+      ) : null;
+    const headerArchivedNode = session.isArchived === true ? <SessionArchivedBadge /> : null;
+
+    const toolbarNode = (
+      <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
+        <div {...stylex.props(styles.toolbarHeader)}>
+          {headerLauncherActions}
+          {headerArchivedNode}
+          {headerAccessNode}
+          {headerMenuNode}
+          {toolbar ? toolbar.endSlot : headerEndSlot}
+        </div>
+      </ErrorBoundary>
+    );
+
+    return (
+      <PrLinkProvider prUrl={latestPr?.url} onOpenPrTab={prLinkHandler}>
+        <SessionLinkProvider enabled={!!onNavigateSession}>
+          {toolbar?.container &&
+            createPortal(
+              <SessionConversationPage className={toolbar.className} hideMessageArea>
+                {toolbarNode}
+              </SessionConversationPage>,
+              toolbar.container
+            )}
+          {isVisible &&
+            !preparingWindow &&
+            onOpenBrowser &&
+            (!browserActionSession || browserActionSession.id === session.id) && (
+              <SessionPreviewPreload
+                session={session}
+                preview={sessionDoc.preview as SessionPreviewDocState | undefined}
+              />
+            )}
+          {isVisible &&
+            sessionDocReady &&
+            (sessionHistory.length > 0 || (sessionHistoryLength === 0 && sessionDocSynced)) && (
+              <span
+                hidden
+                data-window-session-ready={session.id}
+                data-window-requires-stream={sessionHistoryLength > 0 ? 'true' : undefined}
+              />
+            )}
+          <SessionConversationPage
+            className={className}
+            dropActive={imageDropZone.isActive || sessionMentionOverlay}
+            dropKind={sessionMentionOverlay ? 'session-mention' : 'files'}
+            hideMessageArea={hideMessageArea}
+            {...pageDropHandlers}
+          >
+            {/* The outline must centre in the whole conversation page, not only
+              the flex area left after the composer takes its height. */}
+            <div ref={setOutlineOverlayRoot} {...stylex.props(styles.pageOutlineOverlay)} />
+            {!shouldHideHeader &&
+              (headerVariant === 'toolbar' ? (
+                /* Compact toolbar for the merged desktop tab row: right-side
+                 controls only — no title (the context strip owns identity) and
+                 no PR badge (the strip owns PR). */
+                toolbarNode
+              ) : (
+                <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
+                  <SessionConversationPageHeader
+                    startSlot={headerStartSlot}
+                    titleSlot={
+                      <SessionProjectInfo
+                        session={session}
+                        isLoading={shouldShowTitleLoading}
+                        isSyncing={effectiveTitleSyncing}
+                        isMachineOffline={sessionMachineOnlineStatus === 'offline'}
+                        t={t}
+                        localProjectMeta={resolvedLocalProjectMeta}
+                      />
+                    }
+                    desktopActionsSlot={
+                      <div
+                        {...stylex.props(
+                          styles.desktopHeaderActions,
+                          isMobile && styles.hiddenHeaderActions
+                        )}
+                      >
+                        {headerLauncherActions}
+                        {headerGitHubActions}
+                        {headerArchivedNode}
+                        {headerAccessNode}
+                      </div>
+                    }
+                    menuSlot={headerMenuNode}
+                    endSlot={headerEndSlot}
+                    nativeApp={isNativeApp}
+                    reserveMacTrafficLightInset={
+                      !isNativeApp &&
+                      Boolean(headerStartSlot) &&
+                      isMacOSElectronRenderer() &&
+                      !isElectronFullscreen
+                    }
+                  />
+                </ErrorBoundary>
+              ))}
+            {subHeader}
+            {hideMessageArea ? null : (
+              <>
+                <SessionPin
+                  pinnedHistoryId={pinnedHistoryId}
+                  pinnedMessage={pinnedMessage}
+                  onUnpin={handleUnpin}
+                  onScrollToMessage={handleScrollToMessage}
+                />
+                <SessionSearchProvider value={searchContextValue}>
+                  <SessionPinContext.Provider value={pinContextValue}>
+                    {/* Message area */}
+                    <div ref={messageAreaRef} {...stylex.props(styles.messageArea)}>
+                      {isSearchOpen ? (
+                        <SessionSearchBar
+                          query={searchQuery}
+                          currentIndex={activeSearchResultIndex}
+                          totalCount={searchResults.length}
+                          inputRef={searchInputRef}
+                          onQueryChange={handleSearchQueryChange}
+                          onPrevious={() => moveToSearchResult('previous')}
+                          onNext={() => moveToSearchResult('next')}
+                          onClose={closeSearch}
+                          t={t}
+                        />
+                      ) : null}
+                      <ErrorBoundary
+                        name="SessionChatStream"
+                        variant="section"
+                        resetKeys={[session.id]}
+                        fallbackRender={(props) => <MessageListErrorFallback {...props} />}
+                      >
+                        {/* Key forces remount on session change, preventing scroll state bleed between sessions */}
+                        <MessageSendStatusContext.Provider value={sendingMessageIds}>
+                          <MessageSelectionContext.Provider value={shareSelection.context}>
+                            <SessionAgentFileLinkMenuProvider session={session}>
+                              <SessionChatStream
+                                key={session.id}
+                                ref={chatStreamRef}
+                                sessionId={session?.id}
+                                workspaceId={workspaceId}
+                                showSenderIdentity={isMultiMember}
+                                view={conversationView}
+                                isVisible={isVisible}
+                                sessionCreatedAt={session?.createdAt}
+                                dividerLabel={sessionDividerLabel}
+                                {...stylex.props(styles.stream)}
+                                leadingContent={openedByConversationStart}
+                                emptyState={chatStreamEmptyState}
+                                trailingContent={
+                                  unsentFirstMessage ? undefined : pendingMessages.trailingContent
+                                }
+                                localUserMessages={pendingMessages.localUserMessages}
+                                agentActivityLabel={agentActivityLabel}
+                                agentActivityTone={agentActivityTone}
+                                agentActivityShimmer={agentActivityShimmer}
+                                liveTurnActivity={liveTurnActivity}
+                                historyLive={historyLive}
+                                onFileDiffClick={onFileDiffClick}
+                                onFilePathClick={onFilePathClick ? handleFilePathClick : undefined}
+                                onOpenHtmlFile={handleOpenHtmlAttachment}
+                                messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
+                                assistantActions={assistantQuickActions}
+                                assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
+                                onCopyContext={(messageId) => {
+                                  void handleCopyConversationHistory(messageId);
+                                }}
+                                onForkLastAssistant={onForkLastAssistant}
+                                forkWorktreeAvailability={forkWorktreeAvailability}
+                                onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
+                                onEditLastUser={
+                                  editableLastUserMessageId ? handleEditLastUser : undefined
+                                }
+                                editMentionContext={editMentionContext}
+                                onResendUndelivered={handleResendUndelivered}
+                                capacityRetry={capacityRetry ?? undefined}
+                                forkingAssistantMessageId={forkingAssistantMessageId}
+                                onNavigateSession={onNavigateSession}
+                                conversationFontSize={conversationFontSize}
+                                suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
+                                outlineOverlayRoot={outlineOverlayRoot}
+                              />
+                            </SessionAgentFileLinkMenuProvider>
+                          </MessageSelectionContext.Provider>
+                        </MessageSendStatusContext.Provider>
+                      </ErrorBoundary>
+                    </div>
+
+                    {/* Requests and their editor must survive virtual row eviction. */}
+                    {workspaceId && (
+                      <div {...stylex.props(styles.shareRequestsScroller)}>
+                        <ConversationColumn {...stylex.props(styles.shareRequestsColumn)}>
+                          <SessionShareRequestCards
+                            workspaceId={workspaceId}
+                            session={session}
+                            isVisible={isVisible}
+                          />
+                        </ConversationColumn>
+                      </div>
+                    )}
+
+                    {/* The one place a pending permission request is answered; it stands in for the composer. */}
+                    <FloatingPermissionRequest
+                      sessionId={session.id}
+                      sessionStatus={liveSessionStatus ?? undefined}
+                      sessionHistory={permissionSessionHistory}
+                      onStop={() => {
+                        void handleStop();
+                      }}
+                    />
+
+                    {/* Notification permission prompt - shown when session becomes idle (turn completed) */}
+                    {/* TODO(analytics): session/notification_prompt_shown|_permission_granted|_permission_denied.
+                      Visibility + enable/dismiss live inside NotificationPermissionPrompt (owned elsewhere)
+                      and the actual grant/deny resolves on the settings page, so these must be emitted from
+                      that component via onShown/onEnableClicked/onDismissed callbacks (see crossFileNeeds). */}
+                    <NotificationPermissionPrompt
+                      sessionCompleted={session.status?.type === 'idle' && !isSessionWorking}
+                    />
+
+                    {/* Session info bar (desktop AND mobile): the canonical
+                      cluster + fixed stage row merging status, goal, schedule,
+                      and work context, glued to the composer shell. It
+                      replaced the mobile status strip / goal banner /
+                      in-composer scheduled panel. */}
+                    <SessionInfoBar
+                      status={statusStripState}
+                      machine={
+                        sessionMachine
+                          ? {
+                              machineId: session.machineId,
+                              name: sessionMachine.name,
+                              ownerName: workspaceMembers.find(
+                                (member) => member.userId === sessionMachine.ownerUserId
+                              )?.name,
+                              isOwn:
+                                !!currentUser?.id && sessionMachine.ownerUserId === currentUser.id,
+                              isCurrent: localMachineId ? isLocalSession : undefined,
+                              onlineStatus: sessionMachineOnlineStatus,
+                            }
+                          : null
+                      }
+                      compactMachineInfo={isMobile}
+                      goal={latestGoal}
+                      goalCommands={goalCommands}
+                      goalPendingCommand={
+                        pendingGoalCommand && pendingGoalCommand.threadId === latestGoal?.threadId
+                          ? pendingGoalCommand.command
+                          : null
+                      }
+                      onGoalCommand={handleGoalCardCommand}
+                      onGoalDismiss={handleDismissGoalBanner}
+                      scheduleSource={
+                        session.scheduleId
+                          ? {
+                              title:
+                                scheduleRegistry.rows.find(
+                                  (row) => row.scheduleId === session.scheduleId
+                                )?.title ?? t('schedules.source', 'Scheduled task'),
+                              onOpen: () => {
+                                if (workspaceSlug && session.scheduleId)
+                                  void router.navigate({
+                                    to: '/$workspaceName/schedules/$scheduleId',
+                                    params: {
+                                      workspaceName: workspaceSlug,
+                                      scheduleId: session.scheduleId,
+                                    },
+                                  });
+                              },
+                            }
+                          : null
+                      }
+                      scheduledTasks={pendingScheduledTasks}
+                      prCiRuns={infoBarPrCiRuns}
+                      onOpenPrCiRun={handleOpenPrCiRun}
+                      prCiState={latestPrState?.s}
+                      projectName={repoFullName || resolvedLocalProjectMeta?.name || null}
+                      branch={isMobile ? null : session.branchName?.trim() || null}
+                      workspaceLocation={
+                        session.isWorktree
+                          ? {
+                              // GitHub sessions are always worktrees, so surface the
+                              // GitHub identity rather than the redundant worktree mark.
+                              kind: repoFullName ? 'github-worktree' : 'worktree',
+                              path: sessionWorkspacePath,
+                            }
+                          : resolvedLocalProjectMeta
+                            ? { kind: 'folder', path: sessionWorkspacePath }
+                            : null
+                      }
+                      pr={canShowGitHubActions ? effectiveLatestPr : null}
+                      onOpenPr={prLinkHandler}
+                      contextActions={infoBarContextActions}
+                      onOpenAllChanges={onOpenAllChanges}
+                      // Opener + every Session/Tab created here: the in-stream
+                      // creation cards scroll away with the conversation.
+                      relations={
+                        hasSessionRelations ? (
+                          <CurrentSessionRelationsChip
+                            sessionId={session.id}
+                            onOpenSession={handleOpenRelatedSession}
+                          />
+                        ) : undefined
+                      }
+                      onOpenBrowser={browserActionAvailable ? handleOpenBrowser : undefined}
+                      onOpenIosSimulator={
+                        session.iosSimulatorPreviewRequestId ? onOpenIosSimulator : undefined
+                      }
+                      privateAccessStatus={
+                        isMobile && sharing?.visibility === 'private'
+                          ? {
+                              label: t('sharing.privateOnlyYou', 'Private · Only you'),
+                              description: getSessionSharingDescription(t, sharing),
+                              onAction:
+                                sharing.canManage && onShareWithTeam
+                                  ? () => {
+                                      void onShareWithTeam();
+                                    }
+                                  : undefined,
+                            }
+                          : undefined
+                      }
+                      diffStat={changesDiffStat}
+                      // Desktop only: mobile already shows catch-up in its header.
+                      syncStatus={
+                        isMobile
+                          ? null
+                          : contentSyncState === 'catching-up'
+                            ? 'updating'
+                            : effectiveTitleSyncing
+                              ? 'syncing'
+                              : null
+                      }
+                      // Mobile keeps the bar above the session drawer's z-30
+                      // edge-back strip so its leading chip stays tappable.
+                      protectFromEdgeBackZone={isMobile}
+                      // Queued turns stack on the bar (or on the composer when the
+                      // bar is empty). Hidden with the composer: a pending
+                      // permission bypasses the queue, as does share selection.
+                      queue={
+                        (messageQueue.length > 0 || hasPendingQueueRecords) &&
+                        !shouldReplaceComposerWithPermission &&
+                        !shareSelection.active ? (
+                          <MessageQueueDisplay
+                            sessionId={session.id}
+                            items={messageQueue}
+                            onRemove={handleRemoveQueueItem}
+                            onReorder={handleReorderQueueItem}
+                            onEditStart={handleStartQueueItemEdit}
+                            onEditCancel={handleCancelQueueItemEdit}
+                            onEditSave={handleSaveQueueItemEdit}
+                            onSteer={handleSteerQueuedMessage}
+                            showSteerAction={
+                              isSessionActive &&
+                              !!activeAssistantTurnId &&
+                              !isExternalHistoryRefreshing
+                            }
+                            nativeSteerAvailable={nativeSteerAvailable}
+                          />
+                        ) : undefined
+                      }
+                    />
+
+                    {/* Input area - isolated component to prevent full re-renders on typing.
+                      Hidden while a permission is pending so the response buttons claim
+                      the bottom surface; chat queue is bypassed for the same reason. */}
+                    <MessageSelectionToolbar selection={shareSelection} />
+                    <div
+                      {...stylex.props(
+                        styles.composerContents,
+                        shareSelection.active && styles.composerHidden
+                      )}
+                    >
+                      {shouldReplaceComposerWithPermission ? null : (
+                        <SessionChatInputArea
+                          isVisible={isVisible && !shareSelection.active}
+                          claimNavigationFocus={
+                            isVisible && !preparingWindow ? claimNavigationFocus : undefined
+                          }
+                          ref={inputAreaRef}
+                          session={session}
+                          sessionLocalProjectRootPath={resolvedLocalProjectMeta?.rootPath ?? null}
+                          isMachineRemoved={isMachineRemoved}
+                          isAgentBusy={isAgentBusy}
+                          canStopAgent={canStopAgent}
+                          isExternalHistoryRefreshing={isExternalHistoryRefreshing}
+                          externalHistorySyncLabel={externalHistorySyncLabel}
+                          isDark={isDark}
+                          isEmptyConversation={isEmptyConversation}
+                          selectedModeId={selectedModeId}
+                          selectedModelId={selectedModelId}
+                          durableAgentRoleId={sessionConversationConfig.agentRoleId}
+                          durableAgentRoleRevision={sessionConversationConfig.agentRoleRevision}
+                          durableAgentRoleSourceTurnKey={
+                            sessionConversationSourceFence.currentTurnKey
+                          }
+                          durableAgentRoleKnownTurnKeys={
+                            sessionConversationSourceFence.knownTurnKeys
+                          }
+                          durableAgentRoleReady={sessionDocReady || hasPendingConfig}
+                          runConfigHasUserEdits={sessionRunConfigHasUserEdits}
+                          modeOptions={modeOptions}
+                          modelOptions={modelOptions}
+                          rateLimits={sessionRateLimits}
+                          quotaConfig={sessionAgentConfig}
+                          showCodexResetForecast={showCodexResetForecast}
+                          isContextCompacting={isContextCompacting}
+                          configOptionSelectors={configOptionSelectors}
+                          configOptionValues={configOptionValues}
+                          isRepoPublic={isRepoPublic}
+                          availableCommands={availableCommands}
+                          commandsEnabled={isVisible}
+                          freeTurnLimitNotice={freeSessionTurnNotice}
+                          mcp={mcpSelection.menu}
+                          // The info bar above owns this gap (and seats the queue).
+                          hideTopSpacer
+                          onModeChange={handleModeChange}
+                          onModelChange={handleModelChange}
+                          onConfigOptionChange={handleConfigOptionChange}
+                          onSendMessage={handleSendMessage}
+                          onStop={() => {
+                            void handleStop();
+                          }}
+                          onRemoveQueueItem={handleRemoveQueueItem}
+                          onAgentConfigChange={isChildSession ? handleAgentConfigChange : undefined}
+                          onNavigateToComment={onNavigateToComment}
+                          onCommentReferencesChange={onCommentReferencesChange}
+                          onVisualAnnotationReferencesChange={onVisualAnnotationReferencesChange}
+                          onVisualAnnotationReferencesSubmitted={
+                            onVisualAnnotationReferencesSubmitted
+                          }
+                        />
+                      )}
+                    </div>
+                  </SessionPinContext.Provider>
+                </SessionSearchProvider>
+              </>
+            )}
+            <RenameSessionDialog
+              target={renameDialogTarget?.sessionId === session.id ? renameDialogTarget : null}
+              onClose={() => setRenameDialogTarget(null)}
+            />
+            {publicShareWorkspaceId && publicShareSessionId === session.id && (
+              <SessionShareDialog
+                workspaceId={publicShareWorkspaceId}
+                session={session}
+                onClose={() => setPublicShareSessionId(null)}
+              />
+            )}
+            <AlertDialog.Root
+              open={pendingRemoteHtmlFileName !== null}
+              onOpenChange={(open) => {
+                if (open) return;
+                if (!remotePortAllowedRef.current && pendingRemoteHtmlFileName !== null) {
+                  captureSessionEvent('file_preview/remote_port_confirmed', { decision: 'deny' });
+                }
+                remotePortAllowedRef.current = false;
+                setPendingRemoteHtmlFile(null);
+              }}
+            >
+              <AlertDialog.Content>
+                <AlertDialog.Header>
+                  <AlertDialog.Title>
+                    {t('sessions.htmlAttachment.openReportedPortTitle', 'Open the reported port?')}
+                  </AlertDialog.Title>
+                  <AlertDialog.Description>
+                    {t(
+                      'sessions.htmlAttachment.openReportedPortDescription',
+                      'To preview {{name}}, Lody will connect to the local port reported by the Agent and open it in Browser.',
+                      { name: pendingRemoteHtmlFileName ?? '' }
+                    )}
+                  </AlertDialog.Description>
+                </AlertDialog.Header>
+                <AlertDialog.Footer>
+                  <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+                  <AlertDialog.Action
+                    onClick={() => {
+                      remotePortAllowedRef.current = true;
+                      captureSessionEvent('file_preview/remote_port_confirmed', {
+                        decision: 'allow',
+                      });
+                      setPendingRemoteHtmlFile(null);
+                      onOpenBrowser?.();
+                    }}
+                  >
+                    {t('sessions.htmlAttachment.openReportedPortAction', 'Connect and open')}
+                  </AlertDialog.Action>
+                </AlertDialog.Footer>
+              </AlertDialog.Content>
+            </AlertDialog.Root>
+          </SessionConversationPage>
+        </SessionLinkProvider>
+      </PrLinkProvider>
+    );
+  })
+);
+
+SessionChatInterface.displayName = 'SessionChatInterface';

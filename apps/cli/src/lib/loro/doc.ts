@@ -1,0 +1,3912 @@
+import type { LodyRateLimitsCapability } from 'acp-extension-core';
+import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import { terminalNotificationSchema, type TerminalNotification } from '@lody/shared/notifications';
+import { createSessionAgentWrites, type SessionAgentWrites } from './session-agent-writes';
+import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
+import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
+import type { SessionBackend, SessionBackendFactory } from '@/session/session-backend';
+import { readLatestTurn } from '@lody/shared/session-data';
+import { isContainer, type LoroDoc, type LoroList, type LoroMap } from 'loro-crdt';
+import {
+  ACPSessionId,
+  AgentConfigCliType,
+  AgentType,
+  CliType,
+  collectOnlineMachineIdsFromPresence,
+  createHistoryWriter,
+  createSessionControlPlaneMirror,
+  SessionControlPlaneMirror,
+  SessionControlPlaneState,
+  SessionStatusFactory,
+  SessionId,
+  WorkspaceId,
+  getSessionRoomId,
+  getSessionIdFromRoomId,
+  AgentConfigId,
+  MachineId,
+  ManagedBuiltinAgentType,
+  SessionHistoryInput,
+  isCodeCollabFileIndexFlockDocId,
+  isCodeCollabFileIndexSignalFlockDocId,
+  CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
+  SessionMeta,
+  type SessionLegacyMetaFields,
+  type SessionGoalMessage,
+  resolveLatestSessionGoalFromHistory,
+  PermissionOutcomeSchema,
+  type SessionHistoryBackendKind,
+  type SessionQueuePromotionRecord,
+  type SessionSteerOperationRecord,
+  SessionDocMeta,
+  type SessionPreviewDocState,
+  AgentConfigMeta,
+  MachineMeta,
+  getMachineRoomId,
+  SessionStatus,
+  SessionContextWindowUsage,
+  type ProjectRef,
+  SessionPullRequestMeta,
+  SessionPlanEntry,
+  type SessionExternalHistoryCursorDocState,
+  ACP_CAPABILITY_CACHE_VERSION,
+  MessageQueueItem,
+  SessionTitleSource,
+  getAcpCapabilityCacheKey,
+  normalizeSessionPullRequestMeta,
+  getServerNow,
+  shouldRenewAcpCapabilityFetchTime,
+  isLoroRepoDocDeleted,
+  NEW_SESSION_HISTORY_BACKEND,
+  LEGACY_SESSION_HISTORY_BACKEND,
+  getMachineFlockAcpCapabilities,
+  getMachineFlockProviderSetupCancellations,
+  getMachineFlockProviderSetups,
+  getMachineFlockDocId,
+  machineFlockKeys,
+  readMachineFlockRowsFromFlock,
+  getMachineFlockAgentConfigs,
+  isBuiltinAgentType,
+  resolveSessionHistoryStatus,
+  writeMachineFlockRowToFlock,
+  type AcpConfigOptionSummary,
+  type AcpCommandSummary,
+  type AcpModelControls,
+  type SessionGoalAction,
+  type AcpCapabilityCacheEntry,
+  type SessionForkOperation,
+  SessionForkOperationSchema,
+  type LodyPresenceStateMap,
+  type SessionAcpRuntimeConfigPatch,
+  type SessionAcpRuntimeConfigSnapshot,
+  isSensitiveAcpConfigOptionId,
+  BuiltinRuntimeOverridesSchema,
+  CustomAcpLaunchSpecSchema,
+} from '@lody/shared';
+import { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
+import { getProcessLocalLoroWriterLegacy } from '@lody/shared/local-loro-writer/legacy';
+import { LocalLoroWriterNodeTurn } from '@lody/shared/node/local-loro-writer';
+import { v4 as uuidv4 } from 'uuid';
+import { getLogger, type Logger } from '@/utils/logger';
+import { captureException } from '@/instrument';
+import { withSlowOperationWarning } from '@/utils/slow-operation-warning';
+import { traceAsync } from '@/utils/trace-span';
+
+import WebSocketOriginal from 'ws';
+import {
+  LoroRepo,
+  RepoDocHandle,
+  RepoSyncError,
+  RepoWatchHandle,
+  type RepoSyncReport,
+  type TransportConnectionStatus,
+  type RepoRoomSubscription,
+  type RepoTransportRoomStatus,
+} from 'loro-repo';
+import { createCliPresenceRuntimeLegacy, type CliPresenceRuntimeLegacy } from './presence-legacy';
+import { CliMachineMonitorRuntime } from './machine-monitor';
+import {
+  attachAutoMarkLatestUserHistoryAsRead,
+  type AutoMarkLatestUserHistoryAsReadHandle,
+} from './history-auto-read';
+import { attachSessionModelSummary, latestSessionModelFromReader } from './session-model-summary';
+
+import {
+  LoroConnectionRecoveryController,
+  type MetaRoomSyncedListener,
+  type StreamsOnlineListener,
+} from './connection-recovery';
+import { MachineFlockSyncCoordinator } from './machine-flock-sync-coordinator';
+import {
+  createLoroSessionData,
+  setFieldTo,
+  type LoroSessionData,
+  type SessionTurn,
+} from '@lody/shared/session-data';
+import { redactProxyUrl, sanitizeUrlForLogging } from '@/utils/log-sanitize';
+import { getProxyForUrl } from 'proxy-from-env';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import type { RateLimit } from 'acp-extension-core';
+import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
+import {
+  createCliSqliteRepoStore,
+  createDocumentRemoteCursorStore,
+  type DocumentCursorScope,
+} from './sqlite-repo-store';
+import { streamsRoomBinding, type StreamsRoomBinding } from './streams-room-binding';
+import { formatErrorMessage } from '@/utils/format-error';
+import {
+  findSoleMachineAgentConfig,
+  listMergedAgentConfigs,
+  readMachineBuiltinAgentOptOuts,
+  readMergedAgentConfigById,
+  upsertMachineAgentConfig,
+} from '@/lib/agent-config-machine-flock';
+import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
+import { createCliStreamsTransport } from './streams-transport';
+
+const isValidDaemonLaunchConfig = (
+  config: AgentConfigMeta,
+  expectedConfigId: AgentConfigId,
+  expectedMachineId: MachineId
+): boolean => {
+  if (
+    config.id !== expectedConfigId ||
+    config.machineId !== expectedMachineId ||
+    typeof config.agentType !== 'string' ||
+    config.agentType.trim().length === 0 ||
+    typeof config.env !== 'object' ||
+    config.env === null ||
+    Array.isArray(config.env) ||
+    Object.values(config.env).some((value) => typeof value !== 'string')
+  ) {
+    return false;
+  }
+
+  if (config.cliType === 'custom') {
+    return (
+      CustomAcpLaunchSpecSchema.safeParse(config.customAcp).success &&
+      config.runtimeOverrides === undefined
+    );
+  }
+  if (config.cliType === 'registry') {
+    return config.customAcp === undefined && config.runtimeOverrides === undefined;
+  }
+  if (config.cliType === 'builtin') {
+    return (
+      config.customAcp === undefined &&
+      (config.runtimeOverrides === undefined ||
+        BuiltinRuntimeOverridesSchema.safeParse(config.runtimeOverrides).success)
+    );
+  }
+  return false;
+};
+
+type GlobalWithOptionalBun = typeof globalThis & { Bun?: unknown };
+type GlobalWithWebSocket = { WebSocket: typeof ProxiedWebSocket };
+
+const createLocalLoroDataPlaneServer = (
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  presenceRuntime: CliPresenceRuntimeLegacy,
+  machineMonitorRuntime: CliMachineMonitorRuntime
+): LocalLoroDataPlaneServerLegacy =>
+  new LocalLoroDataPlaneServerLegacy({
+    workspaceId,
+    resolveDoc: async (docId) => (await repo.openPersistedDoc(docId)).doc,
+    resolveFlockDoc: async (flockDocId) => (await repo.openFlockDoc(flockDocId)).flock,
+    // The meta room is the repo's internal metaFlock (`repo.getMeta()`).
+    // Renderer `upsertDocMeta` writes must land here so the CLI's doc-metadata
+    // live monitor + dispatch watcher fire (a detached `openFlockDoc('meta')`
+    // would silently swallow every dispatch).
+    resolveMetaFlock: async () => repo.getMeta(),
+    // Relay only the presence this CLI itself authors, so local-first renderers
+    // retain an offline source; online renderers merge it with their independent
+    // cloud snapshot, which is what carries every remote origin.
+    presenceSource: {
+      encodeLocalOrigin: () => presenceRuntime.encodeLocalOriginPresence(),
+      subscribeLocalOrigin: (listener) => presenceRuntime.subscribeLocalOriginPresence(listener),
+    },
+    machineMonitorSource: {
+      apply: (update) => machineMonitorRuntime.applyLocalState(update),
+      encodeAll: () => machineMonitorRuntime.encodeLocalState(),
+      subscribe: (listener) => machineMonitorRuntime.subscribeLocalState(listener),
+    },
+    // All workspace lanes share the physical socket writer and host-turn pacer.
+    writerLegacy: getProcessLocalLoroWriterLegacy(LocalLoroWriterNodeTurn),
+  });
+
+/**
+ * Install process-wide diagnostic interceptors for streams-crdt and Loro Streams
+ * HTTP calls. Guarded to run at most once per process so that fleet-mode
+ * (multiple workspaces) doesn't stack duplicate wrapper layers.
+ */
+let streamsDiagnosticsInstalled = false;
+
+function installStreamsDiagnostics(): void {
+  if (streamsDiagnosticsInstalled) return;
+  streamsDiagnosticsInstalled = true;
+
+  // These process-wide hooks cannot infer the emitting workspace. Resolve the
+  // current root sink at emission time instead of retaining a workspace logger.
+  // Intercept console.error to capture [streams-crdt] / [loro-repo] internal
+  // error messages that would otherwise be lost (not routed to the app logger).
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    if (typeof args[0] === 'string' && args[0].startsWith('[streams-crdt]')) {
+      const detail = args.length > 1 ? ` ${JSON.stringify(args[1])}` : '';
+      getLogger().debug(`[loro-streams-diag] ${args[0]}${detail}`);
+      if (mentionsSqliteBusy(args)) void sqliteLockReporterLegacy.reportBusy('streams-crdt');
+      return;
+    }
+    if (typeof args[0] === 'string' && args[0].startsWith('[loro-repo]')) {
+      const detail = args.length > 1 ? ` ${args[1]}` : '';
+      getLogger().debug(`[loro-streams-diag] ${args[0]}${detail}`);
+      if (mentionsSqliteBusy(args)) void sqliteLockReporterLegacy.reportBusy('loro-repo');
+      return;
+    }
+    origConsoleError.apply(console, args);
+  };
+
+  // Instrument fetch to log Loro Streams 404 responses for root cause diagnosis.
+  // This helps identify which HTTP operation (bootstrap, create, append, catchup)
+  // is returning stream_not_found.
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const response = await origFetch(input, init);
+    if (response.status === 404) {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : (input as Request).url;
+      if (url.includes('/ds/')) {
+        const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+        getLogger().debug(
+          `[loro-streams-diag] HTTP 404 from Streams API: ${method} ${sanitizeUrlForLogging(url)}`
+        );
+      }
+    }
+    return response;
+  };
+}
+
+class ProxiedWebSocket extends WebSocketOriginal {
+  constructor(url: string | URL, protocols?: string | string[]) {
+    const urlString = typeof url === 'string' ? url : url.toString();
+
+    const targetForProxyEnv = urlString.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
+
+    const proxyUrl = getProxyForUrl(targetForProxyEnv);
+    const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+
+    const logger = getLogger('loro:websocket');
+    logger.debug(
+      `Creating WebSocket url=${sanitizeUrlForLogging(urlString)} proxy=${proxyUrl ? redactProxyUrl(proxyUrl) : 'none'} agentValid=${!!agent}`
+    );
+
+    if ((globalThis as GlobalWithOptionalBun).Bun && proxyUrl) {
+      logger.debug(
+        'Bun does not support WebSocket proxy yet: https://github.com/oven-sh/bun/issues/14522'
+      );
+    }
+
+    super(urlString, protocols as ConstructorParameters<typeof WebSocketOriginal>[1], {
+      agent,
+      handshakeTimeout: 15000,
+      perMessageDeflate: false,
+    });
+  }
+}
+
+(globalThis as unknown as GlobalWithWebSocket).WebSocket = ProxiedWebSocket;
+
+import {
+  FlockSyncTimeoutError,
+  readTimeoutEnv,
+  SYNC_CONFIRMATION_TIMEOUT_MS,
+  withTimeout,
+} from './timeout-utils';
+import { FlockSyncUnavailableError } from './flock-sync-errors';
+import { ConcurrentQueue } from '../concurrent-queue';
+import type { CliSqliteRepoStore } from './sqlite-repo-store';
+import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
+import type { CloudBillingPort, CloudStreamsTokenPort } from '@lody/platform';
+
+/**
+ * A local SQLite flush that finishes under this budget is routine; only a
+ * slower one is worth a record in the default log. Observed healthy flushes sit
+ * around 2ms with a tail well under 50ms.
+ */
+const LORO_REPO_FLUSH_SLOW_LOG_MS = 200;
+
+type AcpModeSummary = {
+  id: string;
+  name: string;
+  description?: string;
+};
+
+type AcpModelSummary = {
+  modelId: string;
+  name?: string;
+  description?: string;
+};
+
+export interface LoroDocumentManagerOptions {
+  repo: LoroRepo;
+  workspaceId: WorkspaceId;
+  userId: string;
+  metaSub: RepoRoomSubscription | null;
+  logger: Logger;
+  initialTransportStatus?: TransportConnectionStatus;
+  initialMetaSyncPromise?: Promise<boolean>;
+  initialMetaSyncCompleted?: boolean;
+  presenceRuntime?: CliPresenceRuntimeLegacy | null;
+  machineMonitorRuntime?: CliMachineMonitorRuntime | null;
+  localLoroDataPlaneServer?: LocalLoroDataPlaneServerLegacy | null;
+  sqliteRepoStore?: CliSqliteRepoStore | null;
+  /** LoroDoc Streams cursors for this process; see `DocumentCursorScope`. */
+  documentRemoteCursorStore?: RemoteCursorStore | null;
+  remoteStreamsAttached?: boolean;
+  streamsTokens?: CloudStreamsTokenPort | null;
+  cloudBilling?: CloudBillingPort | null;
+  /**
+   * The local platform owns its Machine Flock doc and has no cloud peer, so its
+   * Flock sync is authoritative without a remote transport confirmation.
+   */
+  localPlatform?: boolean;
+  /** One-shot clients route history to the owner; daemons use installed local factories. */
+  sessionHistoryFactory?: SessionBackendFactory;
+  /** Sole local owner Roost routing; maintenance opens remain explicitly offline. */
+  ownerHistoryRouter?: SessionBackendFactory;
+}
+
+export type LoroRepoPersistReason =
+  | 'session-local-base-ref'
+  | 'session-fork-prepare'
+  | 'session-fork-commit'
+  | 'session-fork-rollback'
+  | 'session-edit-and-resend-commit'
+  | 'session-edit-and-resend-rollback';
+
+export class LoroDocumentManager {
+  public readonly repo: LoroRepo;
+  sessions: Map<SessionId, SessionDocument> = new Map();
+  machine: MachineDocument | null = null;
+  private readonly workspaceId: WorkspaceId;
+  private readonly userId: string;
+  private readonly logger: Logger;
+  private readonly localLoroDataPlaneServer: LocalLoroDataPlaneServerLegacy | null;
+  private readonly sqliteRepoStore: CliSqliteRepoStore | null;
+  private readonly documentRemoteCursorStore: RemoteCursorStore | null;
+  private remoteStreamsAttached: boolean;
+  private remoteStreamsGeneration: number;
+  private machineExistenceWatcher: RepoWatchHandle | null = null;
+  private readonly connectionRecovery: LoroConnectionRecoveryController;
+  private readonly machineFlockSync: MachineFlockSyncCoordinator;
+  /** In-flight `syncFlockDocOrThrow` attempts, keyed by Flock document id. */
+  private readonly activeFlockDocSyncs = new Map<
+    string,
+    { generation: number; promise: Promise<RepoSyncReport> }
+  >();
+  private detachMachineFlockMetaRoomSyncedListener: (() => void) | null = null;
+  private initialMetaSyncCompleted = false;
+  private readonly initialMetaSyncPromise: Promise<boolean>;
+  private presenceRuntime: CliPresenceRuntimeLegacy | null;
+  private machineMonitorRuntime: CliMachineMonitorRuntime | null;
+  private remoteStreamsTokens: Awaited<
+    ReturnType<CliPresenceRuntimeLegacy['createStreamsTokens']>
+  > | null = null;
+  private remoteStreamsStatusUnsubscribe: (() => void) | null = null;
+  private remoteTransportOpQueue: Promise<unknown> = Promise.resolve();
+  private readonly streamsTokens: CloudStreamsTokenPort | null;
+  public readonly cloudBilling: CloudBillingPort | null;
+  private readonly sessionHistoryFactory?: SessionBackendFactory;
+  private readonly ownerHistoryRouter?: SessionBackendFactory;
+  private catalogSync?: WorkspaceCatalogSyncLegacy;
+
+  /** Reader interest belongs to the daemon, never to a discovery request. */
+  async holdCatalogFlockDoc(flockDocId: string): Promise<void> {
+    await this.catalogSync?.hold(flockDocId);
+  }
+
+  async catalogBaselineReady(flockDocId: string | undefined, timeoutMs: number): Promise<boolean> {
+    return this.catalogSync ? this.catalogSync.ready(flockDocId, timeoutMs) : true;
+  }
+
+  static async create(
+    workspaceId: WorkspaceId,
+    userId: string,
+    logger: Logger,
+    options: {
+      attachRemoteOnCreate?: boolean;
+      /** Daemon-only reader lease; one-shot commands retain explicit sync ownership. */
+      keepWorkspaceCatalogJoined?: boolean;
+      /**
+       * Only the daemon passes `shared-durable`; see `DocumentCursorScope`.
+       * The default keeps LoroDoc progress in this process's memory.
+       */
+      documentCursorScope?: DocumentCursorScope;
+      streamsTokens?: CloudStreamsTokenPort | null;
+      cloudBilling?: CloudBillingPort | null;
+      localPlatform?: boolean;
+      sessionHistoryFactory?: SessionBackendFactory;
+      ownerHistoryRouter?: SessionBackendFactory;
+      onStorageWriteFailure?: (error: Error) => void;
+    } = {}
+  ): Promise<LoroDocumentManager> {
+    // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
+    // must run regardless of whether Streams attaches, since all CLI HTTP —
+    // message-handler fetches, R2 uploads, and the deferred Streams token/attach
+    // path — flows through it. Local-first create otherwise stays offline-capable:
+    // the Streams token is fetched only when the remote bridge attaches later
+    // (attachRemoteStreamsTransport), not eagerly here.
+    installCliHttpGlobalDispatcher({ logger });
+    const cliSqliteRepoStore = await traceAsync(
+      logger,
+      'startup.loro_sqlite_store',
+      { workspaceId },
+      async () => await createCliSqliteRepoStore(workspaceId, options.onStorageWriteFailure)
+    );
+    const createRepoTimeoutMs = readTimeoutEnv('LODY_LORO_CREATE_REPO_TIMEOUT_MS', 30_000);
+    const joinMetaTimeoutMs = readTimeoutEnv('LODY_LORO_JOIN_META_TIMEOUT_MS', 30_000);
+    const getFlockDocRetentionMs = (flockDocId: string): number | undefined =>
+      isCodeCollabFileIndexFlockDocId(flockDocId) ||
+      isCodeCollabFileIndexSignalFlockDocId(flockDocId)
+        ? CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS
+        : undefined;
+    logger.debug(
+      `[${workspaceId}] Initializing local-first Loro repo: storageDb=${cliSqliteRepoStore.dbPath}`
+    );
+
+    let repo: LoroRepo | null = null;
+    let presenceRuntime: CliPresenceRuntimeLegacy | null = null;
+    let manager: LoroDocumentManager | null = null;
+    try {
+      const createRepoStartMs = Date.now();
+      repo = await traceAsync(
+        logger,
+        'startup.loro_repo_create',
+        { workspaceId },
+        async () =>
+          await withTimeout(
+            LoroRepo.create({
+              storageAdapter: cliSqliteRepoStore.storageAdapter,
+              metaDebounceCommitMs: 0,
+              flockDocRetentionMs: getFlockDocRetentionMs,
+            }),
+            createRepoTimeoutMs,
+            `Timeout waiting for LoroRepo.create (workspace=${workspaceId})`
+          )
+      );
+      const createdRepo = repo;
+      logger.debug(`[${workspaceId}] LoroRepo created in ${Date.now() - createRepoStartMs}ms`);
+      // Presence is produced locally regardless of remote sync so local-first
+      // renderers get machine/session liveness over the data plane; the cloud
+      // Streams sink is attached later by the remote bridge.
+      presenceRuntime = await createCliPresenceRuntimeLegacy(workspaceId);
+      const machineMonitorRuntime = new CliMachineMonitorRuntime({ workspaceId, logger });
+      // No transport is registered at startup: rooms stay pending/detached
+      // while offline, and renderer↔CLI document sync is served out-of-band by
+      // the data-plane server engine. The cloud Streams transport is added
+      // later by `attachRemoteStreamsTransport`.
+      const localLoroDataPlaneServer = createLocalLoroDataPlaneServer(
+        createdRepo,
+        workspaceId,
+        presenceRuntime,
+        machineMonitorRuntime
+      );
+      const metaSub = await traceAsync(
+        logger,
+        'startup.loro_meta_join',
+        { workspaceId },
+        async () =>
+          await withTimeout(
+            createdRepo.joinMetaRoom(),
+            joinMetaTimeoutMs,
+            `Timeout waiting for repo.joinMetaRoom (workspace=${workspaceId})`
+          )
+      );
+      manager = new LoroDocumentManager({
+        repo: createdRepo,
+        workspaceId,
+        userId,
+        metaSub,
+        logger,
+        // Local-only is a healthy state: with no transport registered, nothing
+        // needs recovering. The Streams adapter's own status drives this once
+        // the remote transport attaches.
+        initialTransportStatus: 'connected',
+        initialMetaSyncPromise: Promise.resolve(false),
+        initialMetaSyncCompleted: false,
+        presenceRuntime,
+        machineMonitorRuntime,
+        localLoroDataPlaneServer,
+        sqliteRepoStore: cliSqliteRepoStore,
+        documentRemoteCursorStore: createDocumentRemoteCursorStore(
+          cliSqliteRepoStore,
+          options.documentCursorScope ?? 'process'
+        ),
+        remoteStreamsAttached: false,
+        streamsTokens: options.streamsTokens ?? null,
+        cloudBilling: options.cloudBilling ?? null,
+        localPlatform: options.localPlatform ?? false,
+        sessionHistoryFactory: options.sessionHistoryFactory,
+        ownerHistoryRouter: options.ownerHistoryRouter,
+      });
+      if (options.keepWorkspaceCatalogJoined) {
+        manager.catalogSync = new WorkspaceCatalogSyncLegacy(
+          createdRepo,
+          workspaceId,
+          logger,
+          options.streamsTokens != null
+        );
+      }
+    } catch (error) {
+      const failures: unknown[] = [error];
+      try {
+        await presenceRuntime?.stop();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+      try {
+        if (repo) {
+          await repo.destroy();
+        } else {
+          cliSqliteRepoStore.sqliteStore.close();
+        }
+      } catch (closeError) {
+        logger.debug(
+          `[${workspaceId}] Failed to close SQLite repo store after init failure: ${formatErrorMessage(
+            closeError
+          )}`
+        );
+      }
+      if (failures.length > 1) {
+        const failure = new AggregateError(
+          failures,
+          'Loro initialization and presence cleanup failed',
+          {
+            cause: error,
+          }
+        );
+        throw failure;
+      }
+      throw error;
+    }
+
+    if (options.attachRemoteOnCreate === true) {
+      // One-shot command path: the caller needs durable cloud sync, so attach
+      // failures must surface instead of silently staying local-only. The
+      // long-lived daemon path attaches later via the remote bridge.
+      try {
+        await manager.attachRemoteStreamsTransport();
+        // Continues in degraded mode on timeout, so this stays a short wait.
+        const syncMetaTimeoutMs = readTimeoutEnv('LODY_LORO_SYNC_META_TIMEOUT_MS', 20_000);
+        const synced = await manager.waitUntilMetaSynced({
+          timeoutMs: syncMetaTimeoutMs,
+          reason: 'create:attach-remote',
+        });
+        if (!synced) {
+          logger.debug(
+            `[${workspaceId}] Initial remote meta sync incomplete; continuing in degraded mode`
+          );
+        }
+      } catch (error) {
+        await manager
+          .cleanUp({ fast: true, preserveSessionStatus: true })
+          .catch((cleanupError: unknown) => {
+            logger.debug(
+              `[${workspaceId}] Failed to clean up manager after remote attach failure: ${formatErrorMessage(
+                cleanupError
+              )}`
+            );
+          });
+        throw error;
+      }
+    }
+    return manager;
+  }
+
+  constructor(options: LoroDocumentManagerOptions) {
+    this.repo = options.repo;
+    this.workspaceId = options.workspaceId;
+    this.userId = options.userId;
+    this.logger = options.logger;
+    this.localLoroDataPlaneServer = options.localLoroDataPlaneServer ?? null;
+    this.sqliteRepoStore = options.sqliteRepoStore ?? null;
+    this.documentRemoteCursorStore = options.documentRemoteCursorStore ?? null;
+    this.remoteStreamsAttached = options.remoteStreamsAttached ?? false;
+    this.streamsTokens = options.streamsTokens ?? null;
+    this.cloudBilling = options.cloudBilling ?? null;
+    this.sessionHistoryFactory = options.sessionHistoryFactory;
+    this.ownerHistoryRouter = options.ownerHistoryRouter;
+    this.remoteStreamsGeneration = this.remoteStreamsAttached ? 1 : 0;
+    this.presenceRuntime = options.presenceRuntime ?? null;
+    this.machineMonitorRuntime = options.machineMonitorRuntime ?? null;
+    const initialTransportStatus = options.initialTransportStatus ?? 'disconnected';
+    const initialMetaSyncPromise = options.initialMetaSyncPromise ?? Promise.resolve(false);
+    const initialMetaSyncCompleted = options.initialMetaSyncCompleted ?? false;
+    this.localLoroDataPlaneServer?.setDocRoomJoinHandler((docId) =>
+      this.handleLocalDocRoomJoin(docId)
+    );
+    this.localLoroDataPlaneServer?.setDocRoomLeaveHandler((docId) =>
+      this.handleLocalDocRoomLeave(docId)
+    );
+    this.localLoroDataPlaneServer?.setFlockRoomJoinHandler((flockDocId) =>
+      this.handleLocalFlockRoomJoin(flockDocId)
+    );
+    this.localLoroDataPlaneServer?.setFlockRoomLeaveHandler((flockDocId) =>
+      this.handleLocalFlockRoomLeave(flockDocId)
+    );
+    this.initialMetaSyncPromise = initialMetaSyncPromise.then((completed) => {
+      if (completed) {
+        this.initialMetaSyncCompleted = true;
+      }
+      return completed;
+    });
+    this.initialMetaSyncCompleted = initialMetaSyncCompleted;
+    this.connectionRecovery = new LoroConnectionRecoveryController({
+      repo: this.repo,
+      workspaceId: this.workspaceId,
+      logger: this.logger,
+      initialMetaSub: options.metaSub,
+      initialTransportStatus,
+      initialMetaSyncPromise: this.initialMetaSyncPromise,
+      initialMetaSyncCompleted,
+      onMetaRoomReady: () => {
+        this.initialMetaSyncCompleted = true;
+      },
+    });
+    this.machineFlockSync = new MachineFlockSyncCoordinator({
+      repo: this.repo,
+      workspaceId: this.workspaceId,
+      logger: this.logger,
+      requireRemoteConfirmation: options.localPlatform !== true,
+    });
+    // Parked-work release, not a rescan: a dirty Machine Flock doc arms no
+    // retry timer of its own when there is no transport, so this signal is its
+    // ONLY wake-up. It must stay on the unthrottled online edge.
+    this.detachMachineFlockMetaRoomSyncedListener = this.connectionRecovery.onStreamsOnline(
+      (reason) => {
+        this.machineFlockSync.retryDirtyNow(`streams-online:${reason}`);
+      }
+    );
+  }
+
+  private setTransportStatus(status: TransportConnectionStatus): void {
+    this.connectionRecovery.setTransportStatus(status);
+  }
+
+  /**
+   * Attach/detach can race (remote bridge reconcile vs offline handling), and
+   * an attach spans slow network waits (token fetch, transport connect).
+   * Serialize both so a detach can't interleave mid-attach and leave the
+   * repo transports/presence in a mixed state.
+   */
+  private runRemoteTransportOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.remoteTransportOpQueue.then(fn, fn);
+    this.remoteTransportOpQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  async attachRemoteStreamsTransport(): Promise<void> {
+    await this.runRemoteTransportOp(() => this.attachRemoteStreamsTransportInner());
+  }
+
+  private async attachRemoteStreamsTransportInner(): Promise<void> {
+    if (this.cleaningUp) throw new Error('document_manager_closing');
+    if (this.remoteStreamsAttached) {
+      return;
+    }
+    if (!this.sqliteRepoStore || !this.documentRemoteCursorStore) {
+      throw new Error('sqlite_repo_store_unavailable');
+    }
+    if (!this.streamsTokens) {
+      throw new Error('cloud_streams_port_unavailable');
+    }
+
+    if (!this.presenceRuntime) throw new Error('presence_owner_unavailable');
+    await this.presenceRuntime.retryCleanup();
+    if (this.remoteStreamsTokens) {
+      await this.remoteStreamsTokens.legacy.retryCleanup();
+      await this.remoteStreamsTokens.legacy.close();
+      this.remoteStreamsTokens = null;
+    }
+    const streamsTokens = await this.presenceRuntime.createStreamsTokens(
+      this.streamsTokens.createTokenProvider({ workspaceId: this.workspaceId })
+    );
+    this.remoteStreamsTokens = streamsTokens;
+    const streamsTransport = await createCliStreamsTransport({
+      content: { mode: 'plaintext' },
+      workspaceId: this.workspaceId,
+      tokenProvider: streamsTokens.legacy,
+      repo: this.repo,
+      documentRemoteCursorStore: this.documentRemoteCursorStore,
+      logger: this.logger,
+    }).catch(async (error: unknown) => {
+      try {
+        await streamsTokens.legacy.close();
+        this.remoteStreamsTokens = null;
+      } catch (cleanup) {
+        const failure = new AggregateError(
+          [error, cleanup],
+          'Streams preparation and token cleanup failed',
+          {
+            cause: error,
+          }
+        );
+        throw failure;
+      }
+      throw error;
+    });
+    installStreamsDiagnostics();
+    const detachStreamsTransportStatusListener = streamsTransport.adapter.onStatusChange(
+      (status) => {
+        this.logger.debug(`[${this.workspaceId}] Loro streams transport status: ${status}`);
+        // With Streams attached, the adapter's own status is the workspace's
+        // transport status (there is no other transport on the CLI repo).
+        this.setTransportStatus(status);
+      }
+    );
+
+    try {
+      await this.repo.addTransport('streams', streamsTransport.adapter, { ephemeral: true });
+      this.remoteStreamsStatusUnsubscribe = detachStreamsTransportStatusListener;
+      // The presence runtime already exists (created at repo init and producing
+      // presence locally); attaching the cloud Streams sink additionally mirrors
+      // it to the cloud presence stream.
+      await this.presenceRuntime.attachStreams({
+        streamsBaseUrl: streamsTransport.gatewayBaseUrl,
+        auth: streamsTokens.native.createAuthCallback(),
+        shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+      });
+      this.machineMonitorRuntime?.attachStreams({
+        streamsBaseUrl: streamsTransport.gatewayBaseUrl,
+        auth: streamsTransport.tokenProvider.createAuthCallback(),
+        shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+      });
+      this.remoteStreamsAttached = true;
+      this.remoteStreamsGeneration += 1;
+      this.logger.info(`[${this.workspaceId}] Remote Streams transport attached`);
+      // addTransport resolves even when individual rooms failed to attach at
+      // the repo level (their bindings sit in 'error', and repo.reconnect does
+      // NOT retry those — only binding.rejoin() does). Surface them here; the
+      // connection-recovery sweep owns the repair. Diagnostics only, and past
+      // the `remoteStreamsAttached` commit point: its own try keeps a throw
+      // here from running the rollback below, which would detach the transport
+      // while the flag stays set and leave the workspace cloud-dead.
+      try {
+        const failedRooms = this.repo
+          .transportRooms('streams')
+          .filter((entry) => entry.subscription.status === 'error');
+        if (failedRooms.length > 0) {
+          this.logger.warn(
+            `[${this.workspaceId}] Streams transport attached with ${failedRooms.length} failed room binding(s): ${failedRooms
+              .map((entry) => `${entry.room.kind}:${entry.room.id}`)
+              .join(', ')} (recovery sweep will rejoin)`
+          );
+        }
+      } catch (error) {
+        this.logger.debug(
+          `[${this.workspaceId}] Failed to inspect Streams room bindings after attach: ${formatErrorMessage(error)}`
+        );
+      }
+    } catch (error) {
+      detachStreamsTransportStatusListener();
+      const failures: unknown[] = [error];
+      const detached = await Promise.allSettled([
+        this.presenceRuntime?.detachStreams(),
+        this.machineMonitorRuntime?.detachStreams(),
+      ]);
+      for (const result of detached) if (result.status === 'rejected') failures.push(result.reason);
+      // Registration happens before connect, so remove and close both boundaries.
+      for (const cleanup of [
+        () => this.repo.removeTransport('streams', { close: true }),
+        () => streamsTransport.adapter.close(),
+        () => streamsTokens.legacy.close(),
+      ]) {
+        try {
+          await cleanup();
+        } catch (failure) {
+          failures.push(failure);
+        }
+      }
+      if (failures.length === 1) this.remoteStreamsTokens = null;
+      this.remoteStreamsStatusUnsubscribe = null;
+      // Back to local-only, which is a healthy state (see create()).
+      this.setTransportStatus('connected');
+      throw failures.length === 1
+        ? error
+        : new AggregateError(failures, 'Streams attach and cleanup failed', { cause: error });
+    }
+  }
+
+  async detachRemoteStreamsTransport(): Promise<void> {
+    await this.runRemoteTransportOp(() => this.detachRemoteStreamsTransportInner());
+  }
+
+  private async detachRemoteStreamsTransportInner(): Promise<void> {
+    if (!this.remoteStreamsAttached) {
+      return;
+    }
+    this.remoteStreamsAttached = false;
+    this.remoteStreamsGeneration += 1;
+    this.remoteStreamsStatusUnsubscribe?.();
+    this.remoteStreamsStatusUnsubscribe = null;
+    // Keep local production alive, but revoke both cloud sinks before their shared token owner.
+    const failures: unknown[] = [];
+    const detached = await Promise.allSettled([
+      this.presenceRuntime?.detachStreams(),
+      this.machineMonitorRuntime?.detachStreams(),
+    ]);
+    for (const result of detached) if (result.status === 'rejected') failures.push(result.reason);
+    try {
+      await this.repo.removeTransport('streams', { close: true });
+    } catch (error) {
+      failures.push(error);
+    }
+    if (this.remoteStreamsTokens) {
+      try {
+        await this.remoteStreamsTokens.legacy.close();
+        this.remoteStreamsTokens = null;
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    this.setTransportStatus('connected');
+    if (failures.length)
+      throw failures.length === 1
+        ? failures[0]
+        : new AggregateError(failures, 'Streams detach cleanup failed');
+    this.logger.info(`[${this.workspaceId}] Remote Streams transport detached`);
+  }
+
+  /**
+   * Persist all pending repo changes to the CLI's local SQLite store.
+   *
+   * This is a local durability barrier, not a cloud-synchronization barrier.
+   * Domain workflows that must survive process exit should await it; cloud
+   * convergence remains owned by the attached Streams transport.
+   */
+  async persistPendingChanges(reason: LoroRepoPersistReason): Promise<void> {
+    const startedAt = Date.now();
+    this.logger.trace(`[${this.workspaceId}] Loro repo flush started (reason=${reason})`);
+    await withSlowOperationWarning(
+      this.repo.flush(),
+      this.logger,
+      `loro-repo.flush(${reason})`,
+      this.workspaceId
+    );
+    // A healthy flush lands in a few milliseconds, so only a flush slow enough
+    // to be worth investigating reaches the default file sink. A flush that hangs instead of returning is
+    // still reported by withSlowOperationWarning above.
+    const durationMs = Date.now() - startedAt;
+    const completed = `[${this.workspaceId}] Loro repo flush completed (reason=${reason} duration=${durationMs}ms)`;
+    if (durationMs >= LORO_REPO_FLUSH_SLOW_LOG_MS) {
+      this.logger.debug(completed);
+    } else {
+      this.logger.trace(completed);
+    }
+  }
+
+  /**
+   * The push-based data-plane engine that serves renderer↔CLI document sync for
+   * this workspace. The CLI socket server routes client connections to it.
+   */
+  getLocalLoroDataPlaneServer(): LocalLoroDataPlaneServerLegacy | null {
+    return this.localLoroDataPlaneServer;
+  }
+
+  /**
+   * THE ONLY PLACE THE CLI MAY CALL `repo.unloadDoc`.
+   *
+   * `unloadDoc` evicts the doc from the repo's instance cache, so the next
+   * `openPersistedDoc` returns a DIFFERENT `LoroDoc`. Anything still holding the
+   * old instance keeps reading and writing an orphan. The local data plane is
+   * exactly such a holder: a doc room resolves its `LoroDoc` once and keeps it
+   * for as long as a renderer stays subscribed, so an unaccompanied unload
+   * silently severs renderer↔CLI sync in both directions (observed: a
+   * GC-evicted session whose next user turn never reached the CLI, so
+   * `TurnHistoryGate` held the whole reply for its full 20s timeout).
+   *
+   * Invalidating AFTER the unload is deliberate: doing it before leaves a window
+   * where a racing join re-opens the doc into the repo cache just in time for
+   * the eviction to strand it again — and that failure is silent, whereas
+   * updates lost in the window here are re-uploaded by the peer's next join
+   * reconciliation.
+   *
+   * Route every new unload through here. `tests/loro-doc-unload-data-plane-integration.test.ts`
+   * fails the build if another `repo.unloadDoc` call site appears.
+   */
+  async unloadDocRoom(docId: string): Promise<void> {
+    await this.repo.unloadDoc(docId);
+    this.localLoroDataPlaneServer?.invalidateDocRoom(docId);
+    this.logger.debug(`[${this.workspaceId}] Unloaded doc ${docId} and invalidated its local room`);
+  }
+
+  isTransportConnected(): boolean {
+    return this.connectionRecovery.isTransportConnected();
+  }
+
+  isTransportRecovering(): boolean {
+    return this.connectionRecovery.isRecovering();
+  }
+
+  getConnectedRoomCount(): number {
+    return this.sessions.size;
+  }
+
+  hasCompletedInitialMetaSync(): boolean {
+    return this.initialMetaSyncCompleted;
+  }
+
+  async waitForInitialMetaSync(options: { timeoutMs?: number } = {}): Promise<boolean> {
+    if (this.initialMetaSyncCompleted) {
+      return true;
+    }
+
+    const timeoutMs = options.timeoutMs ?? 0;
+    if (timeoutMs <= 0) {
+      return await this.initialMetaSyncPromise;
+    }
+
+    const timeoutMessage = `Timeout waiting for initial meta sync (workspace=${this.workspaceId})`;
+    try {
+      return await withTimeout(this.initialMetaSyncPromise, timeoutMs, timeoutMessage);
+    } catch (error) {
+      if (error instanceof Error && error.message === timeoutMessage) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Trigger transport reconnect to recover rooms that may have entered "disconnected"
+   * state (e.g. after network interruption or system sleep).
+   */
+  async reconnectTransport(): Promise<void> {
+    await this.connectionRecovery.reconnect('manual');
+  }
+
+  /**
+   * Expensive recovery signal ("rescan the workspace index"). Rate-limited by
+   * the recovery controller. For "release work parked while offline", use
+   * {@link onStreamsOnline} instead.
+   */
+  onMetaRoomSynced(listener: MetaRoomSyncedListener): () => void {
+    return this.connectionRecovery.onMetaRoomSynced(listener);
+  }
+
+  /** Cheap, unthrottled "the Streams plane is usable again" signal. */
+  onStreamsOnline(listener: StreamsOnlineListener): () => void {
+    return this.connectionRecovery.onStreamsOnline(listener);
+  }
+
+  async waitUntilMetaSynced(
+    options: { timeoutMs?: number; reason?: string } = {}
+  ): Promise<boolean> {
+    return await this.connectionRecovery.waitUntilMetaSynced(options);
+  }
+
+  // Sync-or-throw semantics under native multi-transport: with the single
+  // routed 'streams' transport attached, `repo.sync()` rethrows the original
+  // failure, preserving the throw-on-failure contract below. With ZERO
+  // transports attached (offline, nothing registered) `repo.sync()` resolves
+  // vacuously — same as the old local placeholder member, so parity holds.
+  async syncMetaOrThrow(
+    options: { timeoutMs?: number; reason?: string; requireRemoteConfirmation?: boolean } = {}
+  ): Promise<void> {
+    const reason = options.reason ?? 'explicit-sync';
+    const timeoutMs =
+      options.timeoutMs ??
+      readTimeoutEnv('LODY_LORO_SYNC_META_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
+    const timeoutMessage = `Timeout waiting for workspace metadata sync (workspace=${this.workspaceId})`;
+
+    try {
+      const generation = this.remoteStreamsGeneration;
+      const report = await withTimeout(
+        this.repo.sync({ scope: 'meta' }),
+        timeoutMs,
+        timeoutMessage
+      );
+      if (options.requireRemoteConfirmation) {
+        if (!report.ok) throw new RepoSyncError(report);
+        if (this.streamsTokens !== null || this.remoteStreamsGeneration > 0) {
+          if (
+            !report.transports.some(
+              (transport) => transport.transportId === 'streams' && transport.ok
+            )
+          ) {
+            throw new Error('No remote Streams route confirmed metadata synchronization');
+          }
+          if (!this.remoteStreamsAttached || generation !== this.remoteStreamsGeneration) {
+            throw new Error('Remote Streams transport changed during metadata synchronization');
+          }
+        }
+      }
+      this.initialMetaSyncCompleted = true;
+    } catch (error) {
+      throw new Error(`Workspace metadata sync failed (${reason}): ${formatErrorMessage(error)}`, {
+        cause: error,
+      });
+    }
+  }
+
+  async syncDocOrThrow(
+    docId: string,
+    options: { timeoutMs?: number; reason?: string } = {}
+  ): Promise<void> {
+    const reason = options.reason ?? 'explicit-sync';
+    const timeoutMs =
+      options.timeoutMs ??
+      readTimeoutEnv('LODY_LORO_SYNC_DOC_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
+    const timeoutMessage = `Timeout waiting for document sync (doc=${docId})`;
+
+    try {
+      await withTimeout(
+        this.repo.sync({ scope: 'doc', docIds: [docId] }),
+        timeoutMs,
+        timeoutMessage
+      );
+    } catch (error) {
+      throw new Error(
+        `Document sync failed for ${docId} (${reason}): ${formatErrorMessage(error)}`,
+        {
+          cause: error,
+        }
+      );
+    }
+  }
+
+  async syncRemoteDocOrThrow(
+    docId: string,
+    options: { timeoutMs?: number; reason?: string } = {}
+  ): Promise<void> {
+    if (!this.remoteStreamsAttached) {
+      throw new Error(`Remote Streams transport is not attached (doc=${docId})`);
+    }
+    const generation = this.remoteStreamsGeneration;
+    await this.syncDocOrThrow(docId, options);
+    if (!this.remoteStreamsAttached || this.remoteStreamsGeneration !== generation) {
+      throw new Error(`Remote Streams transport changed during document sync (doc=${docId})`);
+    }
+  }
+
+  /**
+   * Concurrent callers for the SAME document share one round trip. A batch of
+   * sessions starting together (dispatch drain, `session_create_many`) asks for
+   * the identical workspace Flock doc at the same moment, and N syncs of one
+   * document buy nothing but N timeout budgets. Each caller still applies its
+   * OWN timeout to the shared attempt, and a stalled sync is not piled onto —
+   * the same rule `machine-flock-sync-coordinator` already applies per machine.
+   */
+  async syncFlockDocOrThrow(
+    flockDocId: string,
+    options: {
+      timeoutMs?: number;
+      reason?: string;
+      /** Require evidence for catalog-dependent validation, not ordinary local-cache reads. */
+      requireRemoteConfirmation?: boolean;
+    } = {}
+  ): Promise<void> {
+    const reason = options.reason ?? 'explicit-sync';
+    const timeoutMs =
+      options.timeoutMs ??
+      readTimeoutEnv('LODY_LORO_SYNC_MACHINE_FLOCK_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
+    const timeoutMessage = `Timeout waiting for Flock document sync (doc=${flockDocId})`;
+
+    let activeSync = this.activeFlockDocSyncs.get(flockDocId);
+    if (!activeSync) {
+      const generation = this.remoteStreamsGeneration;
+      const started: Promise<RepoSyncReport> = this.repo
+        .sync({ scope: 'doc', flockDocIds: [flockDocId] })
+        .finally(() => {
+          if (this.activeFlockDocSyncs.get(flockDocId)?.promise === started) {
+            this.activeFlockDocSyncs.delete(flockDocId);
+          }
+        });
+      activeSync = { generation, promise: started };
+      this.activeFlockDocSyncs.set(flockDocId, activeSync);
+    }
+
+    try {
+      const report = await withTimeout(
+        activeSync.promise,
+        timeoutMs,
+        new FlockSyncTimeoutError(timeoutMessage)
+      );
+      if (options.requireRemoteConfirmation) {
+        // Validation belongs to each waiter: strict and ordinary reads can share
+        // the round trip without changing each other's local-cache behavior.
+        if (!report.ok) throw new RepoSyncError(report);
+        // A local-only repo is authoritative without a remote route. A manager
+        // with the cloud capability (or a previously attached remote) must prove
+        // that Streams participated in this attempt and has not been replaced.
+        if (this.streamsTokens !== null || this.remoteStreamsGeneration > 0) {
+          if (
+            !report.transports.some(
+              (transport) => transport.transportId === 'streams' && transport.ok
+            )
+          ) {
+            throw new FlockSyncUnavailableError({
+              message: 'No remote Streams route confirmed Flock synchronization',
+              reason: 'no-route',
+            });
+          }
+          if (
+            !this.remoteStreamsAttached ||
+            this.remoteStreamsGeneration !== activeSync.generation
+          ) {
+            throw new FlockSyncUnavailableError({
+              message: 'Remote Streams transport changed during Flock synchronization',
+              reason: 'transport-changed',
+            });
+          }
+        }
+      }
+    } catch (error) {
+      throw new Error(
+        `Flock document sync failed for ${flockDocId} (${reason}): ${formatErrorMessage(error)}`,
+        { cause: error }
+      );
+    }
+  }
+
+  async syncMachineFlockDoc(
+    machineId: MachineId,
+    options: { timeoutMs?: number; reason?: string; scheduleRetry?: boolean } = {}
+  ): Promise<boolean> {
+    return await this.machineFlockSync.syncNow(machineId, {
+      ...options,
+      reason: options.reason ?? 'explicit-sync',
+      scheduleRetry: options.scheduleRetry ?? true,
+    });
+  }
+
+  markMachineFlockDocDirty(
+    machineId: MachineId,
+    options: { reason?: string; timeoutMs?: number; resetBackoff?: boolean } = {}
+  ): void {
+    this.machineFlockSync.markDirty(machineId, options);
+  }
+
+  ensureMachineFlockDocJoined(machineId: MachineId, options: { reason?: string } = {}): void {
+    void this.machineFlockSync.ensureJoined(machineId, options).catch((error: unknown) => {
+      this.logger.debug(
+        `[${this.workspaceId}] Failed to join Machine Flock room (machine=${machineId} reason=${
+          options.reason ?? 'ensure-joined'
+        }): ${formatErrorMessage(error)}`
+      );
+    });
+  }
+
+  private async destroyRepo(options: { fast?: boolean }): Promise<void> {
+    const repoDestroyPromise = this.repo.destroy();
+    if (!options.fast) {
+      await repoDestroyPromise;
+      return;
+    }
+
+    const destroyTimeoutMs = readTimeoutEnv('LODY_LORO_DESTROY_TIMEOUT_MS', 1_000);
+    const timeoutMessage = `Timeout waiting for repo.destroy (workspace=${this.workspaceId})`;
+
+    try {
+      await withTimeout(repoDestroyPromise, destroyTimeoutMs, timeoutMessage);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== timeoutMessage) {
+        throw error;
+      }
+
+      this.logger.debug(
+        `[${this.workspaceId}] Repo destroy timed out after ${destroyTimeoutMs}ms during fast cleanup`
+      );
+    }
+  }
+
+  private pendingSessionDocs = new Map<SessionId, Promise<SessionDocument>>();
+  private readonly localDocRoomHydrateQueue = new ConcurrentQueue<string>(4);
+  private readonly localDocOwnershipChains = new Map<string, Promise<void>>();
+  private localDocRoomBridgeGeneration = 0;
+  private cleaningUp = false;
+  private localDocRoomBridges = new Map<
+    string,
+    {
+      sub: RepoRoomSubscription | null;
+      cancel: () => void;
+      canceled: Promise<void>;
+    }
+  >();
+  private localFlockRoomBridges = new Map<
+    string,
+    {
+      sub: RepoRoomSubscription | null;
+    }
+  >();
+
+  private handleLocalDocRoomJoin(docId: string): void {
+    const sessionId = getSessionIdFromRoomId(docId);
+    if (
+      !sessionId ||
+      this.cleaningUp ||
+      this.sessions.has(sessionId) ||
+      this.pendingSessionDocs.has(sessionId) ||
+      this.localDocRoomBridges.has(docId)
+    ) {
+      return;
+    }
+
+    let cancel!: () => void;
+    const canceled = new Promise<void>((resolve) => {
+      cancel = resolve;
+    });
+    const bridge = { sub: null as RepoRoomSubscription | null, cancel, canceled };
+    const generation = this.localDocRoomBridgeGeneration;
+    this.localDocRoomBridges.set(docId, bridge);
+
+    void this.localDocRoomHydrateQueue
+      .enqueue(
+        docId,
+        async () =>
+          await this.withLocalDocOwnership(docId, async () => {
+            if (
+              this.cleaningUp ||
+              generation !== this.localDocRoomBridgeGeneration ||
+              this.localDocRoomBridges.get(docId) !== bridge ||
+              this.sessions.has(sessionId) ||
+              this.pendingSessionDocs.has(sessionId)
+            ) {
+              return;
+            }
+
+            let sub: RepoRoomSubscription | null = null;
+            try {
+              sub = await this.repo.joinDocRoom(docId);
+              if (
+                this.cleaningUp ||
+                generation !== this.localDocRoomBridgeGeneration ||
+                this.localDocRoomBridges.get(docId) !== bridge ||
+                this.sessions.has(sessionId) ||
+                this.pendingSessionDocs.has(sessionId)
+              ) {
+                return;
+              }
+              bridge.sub = sub;
+              // One cloud reconciliation is sufficient. A later active turn is
+              // owned by SessionDispatchWatcher/SessionDocument; keeping this raw
+              // subscription forever would recreate the historical-room leak.
+              await Promise.race([streamsRoomBinding(sub).firstSyncedWithRemote, bridge.canceled]);
+            } catch (error: unknown) {
+              this.logger.debug(
+                `[${sessionId}] Local data-plane session cloud reconcile failed: ${formatErrorMessage(error)}`
+              );
+            } finally {
+              sub?.unsubscribe();
+              if (this.localDocRoomBridges.get(docId) === bridge) {
+                this.localDocRoomBridges.delete(docId);
+              }
+            }
+          })
+      )
+      .catch((error: unknown) => {
+        this.logger.debug(
+          `[${sessionId}] Local data-plane session cloud reconcile queue failed: ${formatErrorMessage(error)}`
+        );
+      });
+  }
+
+  private handleLocalDocRoomLeave(docId: string): void {
+    const sessionId = getSessionIdFromRoomId(docId);
+    if (!sessionId || this.cleaningUp) {
+      return;
+    }
+    this.cancelLocalDocRoomBridge(docId);
+    const generation = this.localDocRoomBridgeGeneration;
+    void this.localDocRoomHydrateQueue
+      .enqueue(
+        docId,
+        async () =>
+          await this.withLocalDocOwnership(docId, async () => {
+            if (
+              this.cleaningUp ||
+              generation !== this.localDocRoomBridgeGeneration ||
+              this.sessions.has(sessionId) ||
+              this.pendingSessionDocs.has(sessionId) ||
+              this.localDocRoomBridges.has(docId)
+            ) {
+              return;
+            }
+            await this.unloadDocRoom(docId);
+          })
+      )
+      .catch((error: unknown) => {
+        this.logger.debug(
+          `[${sessionId}] Failed to release local data-plane session doc: ${formatErrorMessage(error)}`
+        );
+      });
+  }
+
+  private withLocalDocOwnership<T>(docId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.localDocOwnershipChains.get(docId) ?? Promise.resolve();
+    const result = previous.catch(() => undefined).then(task);
+    const chain = result.then(
+      () => undefined,
+      () => undefined
+    );
+    this.localDocOwnershipChains.set(docId, chain);
+    void chain.finally(() => {
+      if (this.localDocOwnershipChains.get(docId) === chain) {
+        this.localDocOwnershipChains.delete(docId);
+      }
+    });
+    return result;
+  }
+
+  private cancelLocalDocRoomBridge(docId: string): void {
+    const bridge = this.localDocRoomBridges.get(docId);
+    if (!bridge) {
+      return;
+    }
+    this.localDocRoomBridges.delete(docId);
+    bridge.cancel();
+    bridge.sub?.unsubscribe();
+  }
+
+  private handleLocalFlockRoomJoin(flockDocId: string): void {
+    this.ensureFlockDocHydratedForLocalJoin(flockDocId);
+  }
+
+  private handleLocalFlockRoomLeave(flockDocId: string): void {
+    const bridge = this.localFlockRoomBridges.get(flockDocId);
+    if (!bridge) {
+      return;
+    }
+    bridge.sub?.unsubscribe();
+    this.localFlockRoomBridges.delete(flockDocId);
+  }
+
+  // Cloud hydrate for a renderer-joined flock room. Background data relay only:
+  // the CLI's cloud room status is NEVER pushed to the renderer as local room
+  // health — offline, the local room stays healthy and this hydrate simply
+  // fails/retries in the background (specs/local-first-two-plane.md).
+  private ensureFlockDocHydratedForLocalJoin(flockDocId: string): void {
+    const existing = this.localFlockRoomBridges.get(flockDocId);
+    if (existing) {
+      return;
+    }
+
+    const bridge = {
+      sub: null as RepoRoomSubscription | null,
+    };
+    this.localFlockRoomBridges.set(flockDocId, bridge);
+
+    void this.repo
+      .joinFlockDocRoom(flockDocId)
+      .then((sub) => {
+        if (this.localFlockRoomBridges.get(flockDocId) !== bridge) {
+          sub.unsubscribe();
+          return;
+        }
+        bridge.sub = sub;
+        // Binding, not classic: while no transport is attached this must stay
+        // pending (and resolve after a later attach) instead of throwing.
+        void streamsRoomBinding(sub).firstSyncedWithRemote.catch((error: unknown) => {
+          this.logger.debug(
+            `[${this.workspaceId}] Local data-plane Flock room cloud sync failed: flockDocId=${flockDocId} error=${formatErrorMessage(
+              error
+            )}`
+          );
+        });
+      })
+      .catch((error: unknown) => {
+        if (this.localFlockRoomBridges.get(flockDocId) !== bridge) {
+          return;
+        }
+        this.logger.debug(
+          `[${this.workspaceId}] Local data-plane Flock room cloud join failed: flockDocId=${flockDocId} error=${formatErrorMessage(
+            error
+          )}`
+        );
+        this.localFlockRoomBridges.delete(flockDocId);
+      });
+  }
+
+  async getOrCreateSessionDoc(
+    sessionId: SessionId,
+    options: { historyBackend?: SessionHistoryBackendKind; skipAutoRead?: boolean; offlineMaintenance?: boolean } = {}
+  ): Promise<SessionDocument> {
+    const docId = getSessionRoomId(sessionId);
+    // An activated SessionDocument owns the live cloud room from here on. Stop
+    // any one-shot renderer reconciliation without unloading the shared doc.
+    this.cancelLocalDocRoomBridge(docId);
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      if (options.historyBackend) {
+        await createSessionBackend(existing, { historyBackend: options.historyBackend });
+      }
+      return existing;
+    }
+
+    // Guard against concurrent init for the same session
+    const pending = this.pendingSessionDocs.get(sessionId);
+    if (pending) {
+      const sessionDoc = await pending;
+      if (options.historyBackend) {
+        await createSessionBackend(sessionDoc, { historyBackend: options.historyBackend });
+      }
+      return sessionDoc;
+    }
+
+    // Serialize activation with renderer-only release for this exact doc. If a
+    // local leave already started repo.unloadDoc(), wait for it to finish and
+    // open a fresh handle; otherwise the unload could evict the document that
+    // the newly activated SessionDocument is about to retain.
+    const initPromise = this.withLocalDocOwnership(docId, async () => {
+      const sessionDoc = new SessionDocument(
+        this.repo,
+        sessionId,
+        (sessionDocId) => this.unloadDocRoom(sessionDocId),
+        this.logger,
+        this.sessionHistoryFactory ?? this.ownerHistoryRouter
+      );
+      const meta = options.historyBackend ? undefined : await this.repo.getDocMeta(docId);
+      const historyBackend =
+        options.historyBackend ??
+        (!isLoroRepoDocDeleted(meta)
+          ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
+          : undefined);
+      // Observation commands own an isolated manager and must not arm execution's
+      // auto-seen/model-summary writers. This option applies to a new open only;
+      // it never changes the policies of an already-owned cached document.
+      if (options.offlineMaintenance) {
+        await sessionDoc.initOffline(undefined, { historyBackend, skipAutoRead: true });
+      } else {
+        await sessionDoc.init({
+          historyBackend,
+          skipAutoRead: options.skipAutoRead ?? Boolean(this.sessionHistoryFactory),
+        });
+      }
+      // If cleanup ran while we were initializing, destroy the orphaned doc
+      // instead of registering it (cleanUp/cleanSessionDoc only sees this.sessions).
+      if (sessionDoc.isDestroyed) {
+        throw new Error(`Session doc ${sessionId} was destroyed during init`);
+      }
+      this.sessions.set(sessionId, sessionDoc);
+      return sessionDoc;
+    });
+
+    this.pendingSessionDocs.set(sessionId, initPromise);
+    try {
+      return await initPromise;
+    } finally {
+      this.pendingSessionDocs.delete(sessionId);
+    }
+  }
+
+  async getSessionHistorySnapshot(sessionId: SessionId): Promise<SessionHistoryInput[]> {
+    const active = this.sessions.get(sessionId);
+    if (active) {
+      return await (await createSessionBackend(active)).readHistory();
+    }
+
+    const pending = this.pendingSessionDocs.get(sessionId);
+    if (pending) {
+      return await (await createSessionBackend(await pending)).readHistory();
+    }
+
+    const docId = getSessionRoomId(sessionId);
+    // A temporary snapshot destroys (and therefore unloads) its SessionDocument.
+    // Cancel any renderer-only cloud bridge first, then serialize the complete
+    // open/read/destroy lifecycle with raw leave and live SessionDocument takeover.
+    this.cancelLocalDocRoomBridge(docId);
+    return await this.withLocalDocOwnership(docId, async () => {
+      const sessionDoc = new SessionDocument(
+        this.repo,
+        sessionId,
+        (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
+        this.logger,
+        this.sessionHistoryFactory ?? this.ownerHistoryRouter
+      );
+      const meta = await this.repo.getDocMeta(docId);
+      const historyBackend = !isLoroRepoDocDeleted(meta)
+        ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
+        : undefined;
+      await sessionDoc.init({
+        skipAutoRead: true,
+        ...(historyBackend ? { historyBackend } : {}),
+      });
+      try {
+        return await (await createSessionBackend(sessionDoc)).readHistory();
+      } finally {
+        await sessionDoc.destroy({ preserveStatus: true });
+      }
+    });
+  }
+
+  async createSession(
+    machineId: string,
+    cliType: AgentConfigCliType,
+    agentType: AgentType,
+    title?: string
+  ): Promise<SessionId> {
+    const sessionId = uuidv4() as SessionId;
+
+    const createdAt = new Date().toISOString();
+    const sessionMeta: SessionMeta = {
+      id: sessionId,
+      machineId: machineId as MachineId,
+      createdAt,
+      userId: this.userId,
+      status: SessionStatusFactory.initializing(),
+      isArchived: false,
+      cliType,
+      agentType,
+      historyBackend: NEW_SESSION_HISTORY_BACKEND,
+    };
+    const sanitizedTitle = title?.trim();
+    if (sanitizedTitle) {
+      sessionMeta.title = sanitizedTitle;
+    }
+
+    await this.repo.upsertDocMeta(getSessionRoomId(sessionId), sessionMeta);
+    return sessionId;
+  }
+
+  /** Low-level session presence publish. Call only from the session-active-presence lease owner. */
+  publishSessionPresence(sessionId: SessionId, machineId: MachineId, status: SessionStatus): void {
+    this.presenceRuntime?.setSessionPresence({
+      sessionId,
+      machineId,
+      status,
+    });
+  }
+
+  /** Clear this instance's session presence entry (e.g. after dispatch recovery fails). */
+  clearSessionPresence(sessionId: SessionId): void {
+    this.presenceRuntime?.clearSessionPresence(sessionId);
+  }
+
+  async hasAgentConfig(
+    cliType: AgentConfigCliType,
+    agentType: string,
+    machineId: MachineId
+  ): Promise<boolean> {
+    const configs = await listMergedAgentConfigs(this.repo, this.workspaceId, [machineId]);
+    for (const meta of configs) {
+      if (
+        meta.cliType === cliType &&
+        meta.agentType === agentType &&
+        meta.machineId === machineId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async findSoleAgentConfig(
+    cliType: AgentConfigCliType,
+    agentType: string,
+    machineId: MachineId
+  ): Promise<AgentConfigMeta | undefined> {
+    return await findSoleMachineAgentConfig(
+      this.repo,
+      this.workspaceId,
+      machineId,
+      cliType,
+      agentType
+    );
+  }
+
+  /** Managed builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
+  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<ManagedBuiltinAgentType>> {
+    return await readMachineBuiltinAgentOptOuts(this.repo, this.workspaceId, machineId);
+  }
+
+  async getAgentConfigById(
+    agentConfigId: AgentConfigId,
+    machineId?: MachineId
+  ): Promise<AgentConfigMeta | null> {
+    if (machineId) {
+      return (
+        await readMergedAgentConfigById(this.repo, this.workspaceId, machineId, agentConfigId)
+      ).config;
+    }
+    const configs = await listMergedAgentConfigs(this.repo, this.workspaceId);
+    return configs.find((config) => config.id === agentConfigId) ?? null;
+  }
+
+  /**
+   * Resolve the daemon-authoritative Provider config used by a process-launching
+   * Machine RPC. Published configs and durable provider-setup rows are the only
+   * accepted sources; caller-supplied launch fields never participate.
+   */
+  async getAgentConfigForMachineLaunch(
+    agentConfigId: AgentConfigId,
+    machineId: MachineId
+  ): Promise<AgentConfigMeta | null> {
+    const config = await this.getAgentConfigById(agentConfigId, machineId);
+    if (config) {
+      return isValidDaemonLaunchConfig(config, agentConfigId, machineId) ? config : null;
+    }
+
+    const handle = await this.repo.openFlockDoc(getMachineFlockDocId(this.workspaceId, machineId));
+    const rows = readMachineFlockRowsFromFlock(handle.flock, {
+      prefixes: [
+        machineFlockKeys.providerSetup(agentConfigId),
+        machineFlockKeys.providerSetupCancellation(agentConfigId),
+      ],
+    });
+    if (getMachineFlockProviderSetupCancellations(rows)[agentConfigId]) {
+      return null;
+    }
+    const setup = getMachineFlockProviderSetups(rows)[agentConfigId];
+    return setup?.machineId === machineId &&
+      isValidDaemonLaunchConfig(setup.config, agentConfigId, machineId)
+      ? setup.config
+      : null;
+  }
+
+  async createAgentConfig(
+    cliType: AgentConfigCliType,
+    agentType: AgentType,
+    machineId: MachineId,
+    name?: string
+  ): Promise<AgentConfigId> {
+    const agentConfigId = uuidv4() as AgentConfigId;
+    await upsertMachineAgentConfig(
+      this.repo,
+      this.workspaceId,
+      {
+        id: agentConfigId,
+        machineId,
+        name: name ?? agentType,
+        description: undefined,
+        cliType,
+        agentType,
+        env: {},
+      } satisfies AgentConfigMeta,
+      { sync: this, reason: 'agent-config-upsert' }
+    );
+    return agentConfigId;
+  }
+
+  /**
+   * Historical hook kept for startup flow compatibility. Title generation defaults are
+   * now runtime-only and are not persisted into agent config meta.
+   */
+  async applyTitleGenerationDefaults(
+    _cliType: AgentConfigCliType,
+    _agentType: string,
+    _configOptions: AcpConfigOptionSummary[]
+  ): Promise<void> {
+    // Intentionally no-op. New builtin agent configs no longer persist title defaults;
+    // runtime generation computes least-privilege defaults from current ACP configOptions.
+  }
+
+  async registerMachine(machineId: MachineId, machine: MachineMetaPatch): Promise<void> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    // Machine online/offline state lives on the ephemeral presence channel
+    // only; durable `lastSeen` is legacy and no longer written.
+    await this.machine.setMetaState(machine);
+    this.presenceRuntime?.setMachineOnline(machineId);
+  }
+
+  /**
+   * Machine ids with a fresh presence heartbeat, read from the ephemeral
+   * presence room. Returns null when the presence room could not be joined in
+   * time — callers must treat that as "online status unknown", not "offline".
+   */
+  async getOnlineMachineIds(options: { timeoutMs?: number } = {}): Promise<Set<MachineId> | null> {
+    if (!this.presenceRuntime) return null;
+    const joined = await this.presenceRuntime.waitUntilJoined(options.timeoutMs ?? 10_000);
+    if (!joined) return null;
+    return collectOnlineMachineIdsFromPresence(
+      this.presenceRuntime.getPresenceStates(),
+      getServerNow()
+    );
+  }
+
+  /**
+   * Current parsed presence snapshot, or null when the presence room is
+   * unavailable. Read-only access for the PR poller's viewed-session signal.
+   */
+  getPresenceStates(): LodyPresenceStateMap | null {
+    return this.presenceRuntime?.getPresenceStates() ?? null;
+  }
+
+  /**
+   * Subscribe to parsed presence snapshots (fires on any store change).
+   * Returns the unsubscribe fn, or null when the presence room is unavailable.
+   */
+  subscribePresenceStates(listener: (states: LodyPresenceStateMap) => void): (() => void) | null {
+    return this.presenceRuntime?.subscribe(listener) ?? null;
+  }
+
+  async updateRateLimits(
+    machineId: MachineId,
+    agentConfigId: AgentConfigId | undefined,
+    cliType: string,
+    limits: RateLimit,
+    shouldWrite: () => boolean = () => true,
+    expectedConfig?: AgentConfigMeta
+  ): Promise<void> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    await this.machine.updateRateLimits(
+      agentConfigId,
+      cliType,
+      limits,
+      shouldWrite,
+      expectedConfig
+    );
+  }
+
+  async updateAcpCapabilities(
+    machineId: MachineId,
+    configId: AgentConfigId,
+    cliType: AgentConfigCliType,
+    agentType: string,
+    modes: AcpModeSummary[],
+    models: AcpModelSummary[],
+    configOptions: AcpConfigOptionSummary[] | undefined,
+    availableCommands: AcpCommandSummary[] | undefined,
+    sessionFork: boolean,
+    sourceVersion: string,
+    modelReasoningEfforts?: Record<string, string[]>,
+    acknowledgedSteer = false,
+    goalActions?: SessionGoalAction[],
+    options: AcpCapabilityWriteOptions = {}
+  ): Promise<AcpCapabilityCacheEntry> {
+    options.signal?.throwIfAborted();
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    options.signal?.throwIfAborted();
+    return await this.machine.updateAcpCapabilities(
+      configId,
+      cliType,
+      agentType,
+      modes,
+      models,
+      configOptions,
+      availableCommands,
+      sessionFork,
+      sourceVersion,
+      modelReasoningEfforts,
+      acknowledgedSteer,
+      goalActions,
+      options
+    );
+  }
+
+  async getAcpCapabilities(
+    machineId: MachineId,
+    configId: AgentConfigId
+  ): Promise<AcpCapabilityCacheEntry | undefined> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    return this.machine.getAcpCapabilities(configId);
+  }
+
+  private createMachineDocument(machineId: MachineId): MachineDocument {
+    return new MachineDocument(this.repo, this.workspaceId, machineId, (reason) => {
+      this.markMachineFlockDocDirty(machineId, { reason });
+    });
+  }
+
+  /**
+   * Restores this machine document when the repo marks it as missing/deleted.
+   * This should be called on reconnect to prevent stale offline status.
+   */
+  async restoreMachineDocument(machineId: MachineId): Promise<void> {
+    const machineRoomId = getMachineRoomId(machineId);
+    await this.repo.restoreDoc(machineRoomId);
+    this.logger.debug(`Restored machine document for ${machineId}`);
+  }
+
+  /**
+   * Watches for machine document existence changes and restores the document if needed.
+   * This ensures the machine stays online even if the repo marks it missing unexpectedly.
+   */
+  watchMachineDocumentExistence(machineId: MachineId): void {
+    // Clean up any existing watcher
+    this.machineExistenceWatcher?.unsubscribe();
+
+    const machineRoomId = getMachineRoomId(machineId);
+    this.machineExistenceWatcher = this.repo.watch(
+      (event) => {
+        if (
+          event.kind === 'doc-existence-changed' &&
+          event.docId === machineRoomId &&
+          (event.to === 'deleted' || event.to === 'missing')
+        ) {
+          this.logger.debug(`Detected missing machine document for ${machineId}, restoring it`);
+          void this.restoreMachineDocument(machineId);
+        }
+      },
+      { kinds: ['doc-existence-changed'], docIds: [machineRoomId] }
+    );
+    this.logger.debug(`Started watching document existence for machine ${machineId}`);
+  }
+
+  async cleanUp(options: { fast?: boolean; preserveSessionStatus?: boolean } = {}) {
+    this.cleaningUp = true;
+    let presenceCleanupFailure: unknown;
+    try {
+      await this.catalogSync?.close();
+    } catch (error) {
+      presenceCleanupFailure = error;
+    }
+    this.localDocRoomBridgeGeneration += 1;
+    for (const docId of [...this.localDocRoomBridges.keys()]) {
+      this.cancelLocalDocRoomBridge(docId);
+    }
+    try {
+      await this.localLoroDataPlaneServer?.disposeLegacy();
+    } catch (error) {
+      // Still stop presence: a live owner left behind would refuse every later
+      // owner of this workspace, while a stopped one can be retired.
+      await this.presenceRuntime?.stop().catch(() => undefined);
+      throw error;
+    }
+    try {
+      await this.machineMonitorRuntime?.stop();
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Failed to stop machine monitor runtime: ${formatErrorMessage(error)}`
+      );
+    }
+    if (this.remoteStreamsTokens) {
+      try {
+        await this.detachRemoteStreamsTransport();
+      } catch (error) {
+        presenceCleanupFailure = presenceCleanupFailure
+          ? new AggregateError([presenceCleanupFailure, error], 'Workspace cleanup failed')
+          : error;
+      }
+    }
+    try {
+      await this.presenceRuntime?.stop();
+    } catch (error) {
+      presenceCleanupFailure = presenceCleanupFailure
+        ? new AggregateError([presenceCleanupFailure, error], 'Workspace cleanup failed', {
+            cause: error,
+          })
+        : error;
+      this.logger.debug(
+        `[${this.workspaceId}] Failed to stop Loro presence runtime: ${formatErrorMessage(error)}`
+      );
+    }
+    this.detachMachineFlockMetaRoomSyncedListener?.();
+    this.detachMachineFlockMetaRoomSyncedListener = null;
+    await this.machineFlockSync.cleanUp();
+    await this.connectionRecovery.cleanUp();
+    // Await and destroy any in-flight session doc inits so they don't
+    // re-register themselves after cleanup has run.
+    for (const [sessionId, pending] of this.pendingSessionDocs) {
+      try {
+        const doc = await pending;
+        await doc.destroy({ preserveStatus: options.preserveSessionStatus });
+        this.sessions.delete(sessionId);
+      } catch {
+        // Init failed — nothing to clean up
+      }
+    }
+    this.pendingSessionDocs.clear();
+    this.localDocRoomBridges.clear();
+    for (const bridge of this.localFlockRoomBridges.values()) {
+      bridge.sub?.unsubscribe();
+    }
+    this.localFlockRoomBridges.clear();
+
+    for (const sessionDoc of this.sessions.values()) {
+      await sessionDoc.destroy({ preserveStatus: options.preserveSessionStatus });
+    }
+    await this.machine?.destroy();
+    this.machine = null;
+    this.sessions.clear();
+    this.machineExistenceWatcher?.unsubscribe();
+    this.machineExistenceWatcher = null;
+    this.remoteStreamsStatusUnsubscribe?.();
+    this.remoteStreamsStatusUnsubscribe = null;
+    await this.destroyRepo({ fast: options.fast });
+    if (presenceCleanupFailure) throw presenceCleanupFailure;
+  }
+
+  configureMachineMonitor(
+    machineId: MachineId,
+    snapshotProvider: () => Promise<import('@lody/shared').MachineMonitorSnapshot>
+  ): void {
+    this.machineMonitorRuntime?.configure(machineId, snapshotProvider);
+  }
+
+  clearMachineMonitorProvider(): void {
+    this.machineMonitorRuntime?.clearProvider();
+  }
+
+  async cleanSessionDoc(
+    sessionId: SessionId,
+    options: { preserveStatus?: boolean } = {}
+  ): Promise<void> {
+    // Also await any in-flight init for this session
+    const pending = this.pendingSessionDocs.get(sessionId);
+    if (pending) {
+      try {
+        const doc = await pending;
+        await doc.destroy({ preserveStatus: options.preserveStatus });
+        this.sessions.delete(sessionId);
+      } catch {
+        // Init failed — nothing to clean up
+      }
+      this.pendingSessionDocs.delete(sessionId);
+    }
+
+    const sessionDoc = this.sessions.get(sessionId);
+    if (sessionDoc) {
+      await sessionDoc.destroy({ preserveStatus: options.preserveStatus });
+      this.sessions.delete(sessionId);
+    }
+  }
+}
+
+export interface LoroDocument<Doc, Meta> {
+  roomId: string;
+  init: () => Promise<void>;
+  destroy: (options?: { preserveStatus?: boolean }) => Promise<void>;
+  getMetaState: () => Promise<Meta | undefined>;
+  getDocState: () => Promise<Doc | undefined>;
+}
+
+type SessionDocInitialState = {
+  session?: {
+    id?: SessionId;
+  };
+  history?: SessionHistoryInput[];
+  forkOperation?: SessionForkOperation;
+};
+
+export type RestoredSessionSnapshot = {
+  sessionId: SessionId;
+  metadata: SessionMeta;
+  control: Omit<SessionDocMeta, 'history'>;
+  queued: readonly MessageQueueItem[];
+  goal: SessionGoalMessage | undefined;
+  goalTurnId: string | undefined;
+  pendingUserIds: string[];
+  pendingInputs: readonly SessionTurn[];
+  unfinishedAssistantIds: string[];
+};
+
+export type RestoredForkTargetSnapshot = {
+  sessionId: SessionId;
+  marker: import('../../session/session-fork-operation-store').SessionForkOperationMarker;
+  metadata: SessionMeta | undefined;
+  control: Omit<SessionDocMeta, 'history'>;
+  operation: SessionForkOperation | undefined;
+  origin: { sourceSessionId: string; sourceTurnId: string } | undefined;
+};
+
+const configOptionValuesEqual = (
+  left: SessionAcpRuntimeConfigSnapshot['configOptionValues'],
+  right: SessionAcpRuntimeConfigSnapshot['configOptionValues']
+): boolean => {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  return (
+    leftKeys.length === Object.keys(right).length &&
+    leftKeys.every((key) => left[key] === right[key])
+  );
+};
+
+const acpRuntimeConfigEqual = (
+  left: SessionAcpRuntimeConfigSnapshot,
+  right: Omit<SessionAcpRuntimeConfigSnapshot, 'revision'>
+): boolean =>
+  left.acpSessionId === right.acpSessionId &&
+  left.basedOnUserTurnId === right.basedOnUserTurnId &&
+  left.modeId === right.modeId &&
+  left.modelId === right.modelId &&
+  configOptionValuesEqual(left.configOptionValues, right.configOptionValues);
+
+/**
+ * Hard cap on how long a queued message can hold the head-of-queue dispatch lock
+ * via `isEditing`. If the editing client never releases (hard close, crash, killed
+ * tab), the CLI dispatches the message anyway after this window. See
+ * `popMessageQueue`.
+ */
+const EDITING_LEASE_MS = 5 * 60 * 1000;
+
+/**
+ * Subscribe to any session change for a composed session document: control fields
+ * from the control-plane Mirror plus history from the session-data observation. A
+ * document that was not composed through `composeSessionData` throws.
+ */
+export function subscribeSessionChanges(
+  sessionDoc: Pick<SessionDocument, 'subscribeAll'> &
+    Partial<Pick<SessionDocument, 'subscribeControl' | 'getSessionBackend'>>,
+  listener: () => void,
+  backend?: Pick<SessionBackend, 'subscribeHistory'>
+): () => void {
+  const backendAccessor = sessionDoc.getSessionBackend;
+  backend ??= backendAccessor?.call(sessionDoc);
+  if (!backend && typeof backendAccessor === 'function') {
+    throw new Error('Session backend is not bound for session changes');
+  }
+  if (backend && sessionDoc.subscribeControl) {
+    const unsubscribeControl = sessionDoc.subscribeControl(listener);
+    const unsubscribeHistory = backend.subscribeHistory(listener);
+    return () => {
+      unsubscribeControl();
+      unsubscribeHistory();
+    };
+  }
+  return sessionDoc.subscribeAll(listener);
+}
+
+export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'history'>, SessionMeta> {
+  private mirror: SessionControlPlaneMirror | null = null;
+  handle: RepoDocHandle | null = null;
+  docSub: RepoRoomSubscription | null = null;
+  // Detached-aware 'streams' binding view of `docSub` (see streamsRoomBinding);
+  // all status reads and sync waits go through it, never the classic surface.
+  private docBinding: StreamsRoomBinding | null = null;
+  private detachDocRoomStatusListener: (() => void) | null = null;
+  private readonly docRoomStatusListeners = new Set<(status: RepoTransportRoomStatus) => void>();
+  private historyAutoReadHandle: AutoMarkLatestUserHistoryAsReadHandle | null = null;
+  private modelSummary: ReturnType<typeof attachSessionModelSummary> | null = null;
+  /** Serialize async ACP runtime patches so history reads cannot race a newer patch. */
+  private acpRuntimeConfigPatchSerial: Promise<unknown> = Promise.resolve();
+  private destroyed = false;
+  /** Backend bound during initialization; subscriptions must use this instance. */
+  private sessionBackendInstance: SessionBackend | null = null;
+  /**
+   * CRDT-neutral read/write seam over the same doc and the Mirror's one shared
+   * writer. Business callers use this instead of raw history callbacks; Loro,
+   * Mirror and container ids stay inside the adapter.
+   */
+  private sessionDataInstance: LoroSessionData | null = null;
+
+  get isDestroyed(): boolean {
+    return this.destroyed;
+  }
+  private remoteSyncReady: Promise<void> = Promise.resolve();
+  private offlineRestoreReady = false;
+  roomId: string = '';
+  constructor(
+    private repo: LoroRepo,
+    public sessionId: SessionId,
+    /**
+     * Evicts the doc from the repo cache AND invalidates the local data-plane
+     * room bound to the old instance. Injected rather than calling
+     * `repo.unloadDoc` directly so the two can never be separated — see
+     * `LoroDocumentManager.unloadDocRoom`.
+     */
+    private unloadDocRoom: (docId: string) => Promise<void>,
+    private logger: Logger = getLogger('loro'),
+    readonly historyBackendFactory?: SessionBackendFactory
+  ) {
+    this.roomId = getSessionRoomId(this.sessionId);
+  }
+
+  /**
+   * Compose the control-plane Mirror, the one shared writer and the session-data
+   * seam over an opened doc. This is the only production composition; a document
+   * that has not been composed here has no `sessionData` and no control Mirror.
+   * `init()` calls it with the opened handle; tests call it with a fixture doc.
+   */
+  composeSessionData(
+    doc: LoroDoc,
+    initialState?: SessionDocInitialState,
+    options: { historyBackend?: SessionHistoryBackendKind } = {}
+  ): void {
+    this.modelSummary?.dispose();
+    this.modelSummary = null;
+    this.historyAutoReadHandle?.dispose();
+    this.historyAutoReadHandle = null;
+    this.sessionDataInstance?.dispose();
+    this.sessionDataInstance = null;
+    this.mirror?.dispose();
+    const initialHistory = initialState?.history ?? [];
+    const mergedSession = initialState?.session
+      ? { ...initialState.session, id: this.sessionId }
+      : { id: this.sessionId };
+    const controlInitialState = { ...(initialState ?? {}) } as Record<string, unknown>;
+    delete controlInitialState.history;
+    this.mirror = createSessionControlPlaneMirror({
+      doc,
+      initialState: {
+        ...controlInitialState,
+        session: mergedSession,
+      } as SessionControlPlaneState,
+    });
+    try {
+      // The control plane is shared by every backend, but history storage is not.
+      // A Roost session must not construct a Loro reader/writer while opening a
+      // long conversation; the registered backend owns that history surface.
+      if ((options.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND) !== 'loro') {
+        if (initialHistory.length > 0) {
+          throw new Error(
+            `Cannot seed history through the Loro document for backend ${options.historyBackend}`
+          );
+        }
+        this.sessionDataInstance = null;
+        return;
+      }
+      // Seed a brand-new document's history through the shared writer. A persisted
+      // document already holds its history; the control Mirror never reads it.
+      const writer = createHistoryWriter(doc);
+      if (initialHistory.length > 0 && doc.getList('history').length === 0) {
+        writer.update(() => initialHistory);
+      }
+      this.sessionDataInstance = createLoroSessionData({
+        sessionId: this.sessionId,
+        doc,
+        // One writer instance owns local history writes; the control Mirror never
+        // materializes history.
+        writer,
+        // The composed history import binds its cursor through the control plane:
+        // the adapter reads/writes the cursor in the same synchronous block as
+        // the history write, with no await gap.
+        historyImportCursor: {
+          read: () => this.mirror?.getState().externalHistoryCursor,
+          write: (cursor) => {
+            this.mirror?.setState({
+              externalHistoryCursor: cursor as SessionExternalHistoryCursorDocState,
+            });
+          },
+        },
+      });
+    } catch (error) {
+      this.sessionDataInstance?.dispose();
+      this.sessionDataInstance = null;
+      this.mirror?.dispose();
+      this.mirror = null;
+      throw error;
+    }
+  }
+
+  /**
+   * Arm the auto-read observe policy (mark the latest unread user turn seen).
+   *
+   * Deliberately separate from storage composition: a read-only open
+   * (`init({ skipAutoRead: true })`, the temporary-snapshot path) composes the
+   * reader/writer without arming a write observer, so opening a doc cannot
+   * change it. Normal `init`/`initOffline` arm it explicitly. Idempotent.
+   */
+  get agentWrites(): SessionAgentWrites {
+    if (!this.sessionDataInstance) throw new Error('SessionDocument not initialized');
+    return createSessionAgentWrites(this.sessionDataInstance.writer);
+  }
+
+  /**
+   * Return the backend selected when this document was opened. The binding is
+   * stable for the document lifetime, so synchronous waiters can subscribe
+   * without resolving a factory or re-reading metadata.
+   */
+  getSessionBackend(): SessionBackend | undefined {
+    return this.sessionBackendInstance ?? undefined;
+  }
+
+  attachAutoRead(): void {
+    if (this.historyAutoReadHandle) return;
+    this.historyAutoReadHandle = attachAutoMarkLatestUserHistoryAsRead(this.sessionData, (id) =>
+      this.agentWrites.markTurnSeen(id)
+    );
+  }
+
+  /**
+   * Project the latest assistant model into catalog metadata. Armed with the
+   * other write observers, never with a temporary snapshot open.
+   */
+  attachModelSummary(): void {
+    if (this.modelSummary) return;
+    this.modelSummary = attachSessionModelSummary(
+      {
+        subscribe: (listener) => {
+          const observation = this.sessionData.history.observe(() => listener());
+          return () => observation.unsubscribe();
+        },
+        latestModel: () => latestSessionModelFromReader(this.sessionData.history),
+      },
+      async (lastModel, active) => {
+        const current = await this.repo.getDocMeta(this.roomId);
+        const meta = current?.meta as SessionMeta | undefined;
+        // Hidden fork targets and deleted sessions must never be published by a projection.
+        if (!active() || !current || isLoroRepoDocDeleted(current) || meta?.id !== this.sessionId)
+          return false;
+        if (JSON.stringify(meta.lastModel) !== JSON.stringify(lastModel)) {
+          await this.repo.upsertDocMeta(this.roomId, { lastModel });
+        }
+        return true;
+      },
+      () =>
+        this.logger.warn(
+          `[${this.sessionId}] Failed to publish model summary; retry on next history change`
+        )
+    );
+    if (this.sessionData.history.count() > 0) void this.modelSummary.sync();
+  }
+
+  /** Re-run the projection once a catalog row the publisher previously skipped exists. */
+  async syncModelSummary(): Promise<void> {
+    await this.modelSummary?.flush();
+  }
+
+  /** Publish the latest assistant model for a backend-owned history store. */
+  async setLastModel(lastModel: SessionMeta['lastModel']): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    const meta = current?.meta as SessionMeta | undefined;
+    if (meta?.id !== undefined && meta.id !== this.sessionId) return;
+    if (JSON.stringify(meta?.lastModel) === JSON.stringify(lastModel)) return;
+    await this.repo.upsertDocMeta(this.roomId, { lastModel });
+  }
+
+  /**
+   * The domain seam for session history. Callers express business operations
+   * (`appendTurn`, `setTurnField`, `respondPermission`, ...) and never see the
+   * Loro doc, the Mirror, or a container id.
+   */
+  get sessionData(): LoroSessionData {
+    if (!this.sessionDataInstance) throw new Error('SessionDocument not initialized');
+    return this.sessionDataInstance;
+  }
+
+  /**
+   * Subscribe to any session change: control fields (through the control-plane
+   * Mirror) and history (through the gap-free reader observation). Callers that
+   * only care about control state can use `mirror.subscribe` directly.
+   */
+  subscribeAll(listener: () => void): () => void {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const history = this.sessionBackendInstance?.history ?? this.sessionData.history;
+    let disposed = false;
+    const unsubscribeMirror = this.subscribeControl(() => {
+      if (!disposed) listener();
+    });
+    const observation = history.observe(() => {
+      if (!disposed) listener();
+    });
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      unsubscribeMirror();
+      observation.unsubscribe();
+    };
+  }
+
+  subscribeControl(listener: () => void): () => void {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    return this.mirror.subscribe(listener);
+  }
+
+  async init(options: { skipAutoRead?: boolean; historyBackend?: SessionHistoryBackendKind } = {}) {
+    this.destroyed = false;
+    try {
+      this.handle = await this.repo.openPersistedDoc(this.roomId);
+      const historyBackend = await this.resolveHistoryBackend(options.historyBackend);
+      // Create the mirror before remote sync completes so dispatch watchers can subscribe
+      // immediately; the room join continues in the background and remote changes merge later.
+      this.composeSessionData(this.handle.doc, undefined, {
+        historyBackend,
+      });
+      this.sessionBackendInstance = await createSessionBackend(this, { historyBackend });
+      await this.sessionBackendInstance.initialize({ skipAutoRead: options.skipAutoRead === true });
+      this.remoteSyncReady = this.startDocRoomSync();
+    } catch (error) {
+      await this.abortInitialization();
+      throw error;
+    }
+  }
+
+  /**
+   * Returns a promise that resolves when the initial remote sync completes
+   * (or when the sync timeout expires). Resolves immediately if sync already finished.
+   */
+  async waitForRemoteSync(): Promise<void> {
+    await this.remoteSyncReady;
+  }
+
+  async ensureDocRoomJoined(): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (!this.docSub) {
+      this.remoteSyncReady = this.startDocRoomSync();
+    }
+
+    await this.remoteSyncReady;
+  }
+
+  getDocRoomStatus(): RepoTransportRoomStatus | undefined {
+    return this.docBinding?.status;
+  }
+
+  onDocRoomStatusChange(listener: (status: RepoTransportRoomStatus) => void): () => void {
+    this.docRoomStatusListeners.add(listener);
+    const status = this.getDocRoomStatus();
+    if (status) {
+      listener(status);
+    }
+    return () => {
+      this.docRoomStatusListeners.delete(listener);
+    };
+  }
+
+  private attachDocRoomStatusSource(binding: StreamsRoomBinding): void {
+    this.detachDocRoomStatusListener?.();
+    this.detachDocRoomStatusListener = binding.onStatusChange((status) => {
+      this.emitDocRoomStatus(status);
+    });
+    if (binding.status) {
+      this.emitDocRoomStatus(binding.status);
+    }
+  }
+
+  private emitDocRoomStatus(status: RepoTransportRoomStatus): void {
+    for (const listener of Array.from(this.docRoomStatusListeners)) {
+      listener(status);
+    }
+  }
+
+  async rejoinDocRoom(): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (!this.docSub) {
+      await this.ensureDocRoomJoined();
+      return;
+    }
+
+    if (this.docSub.rejoin) {
+      await this.docSub.rejoin();
+    }
+  }
+
+  /**
+   * Initialize without joining any transport rooms.
+   * This is intended for tests or fully-offline usage.
+   */
+  async initOffline(
+    initialState?: SessionDocInitialState,
+    options: { historyBackend?: SessionHistoryBackendKind; skipAutoRead?: boolean } = {}
+  ) {
+    this.destroyed = false;
+    try {
+      this.handle = await this.repo.openPersistedDoc(this.roomId);
+      const historyBackend = await this.resolveHistoryBackend(options.historyBackend);
+      this.docSub?.unsubscribe();
+      this.docSub = null;
+      this.docBinding = null;
+      this.detachDocRoomStatusListener?.();
+      this.detachDocRoomStatusListener = null;
+      this.composeSessionData(this.handle.doc, initialState, {
+        historyBackend,
+      });
+      this.sessionBackendInstance = await createSessionBackend(this, { historyBackend });
+      await this.sessionBackendInstance.initialize({ skipAutoRead: options.skipAutoRead ?? false });
+      this.offlineRestoreReady = options.skipAutoRead === true;
+    } catch (error) {
+      await this.abortInitialization();
+      throw error;
+    }
+  }
+
+  private async resolveHistoryBackend(
+    requested?: SessionHistoryBackendKind
+  ): Promise<SessionHistoryBackendKind> {
+    if (requested) return requested;
+    const record = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(record)) return LEGACY_SESSION_HISTORY_BACKEND;
+    return (
+      (record?.meta as Partial<SessionMeta> | undefined)?.historyBackend ??
+      LEGACY_SESSION_HISTORY_BACKEND
+    );
+  }
+
+  /** Release every partially-created resource when backend selection/open fails. */
+  private async abortInitialization(): Promise<void> {
+    this.destroyed = true;
+    await disposeSessionBackend(this).catch(() => {});
+    this.sessionBackendInstance = null;
+    this.docSub?.unsubscribe();
+    this.docSub = null;
+    this.docBinding = null;
+    this.detachDocRoomStatusListener?.();
+    this.detachDocRoomStatusListener = null;
+    this.docRoomStatusListeners.clear();
+    if (this.handle) {
+      await this.unloadDocRoom(this.roomId).catch(() => {});
+    }
+    this.sessionDataInstance?.dispose();
+    this.sessionDataInstance = null;
+    this.modelSummary?.dispose();
+    this.modelSummary = null;
+    this.historyAutoReadHandle?.dispose();
+    this.historyAutoReadHandle = null;
+    this.mirror?.dispose();
+    this.mirror = null;
+    this.handle = null;
+  }
+
+  private async startDocRoomSync(): Promise<void> {
+    // Join failures (typically stream_not_found while the web client is still
+    // pre-creating the session doc stream in the background) retry with capped
+    // exponential backoff instead of giving up after ~3s. Web-side stream
+    // creation can lag by up to its 10s timeout, and a dropped join here used
+    // to leave the pending-turn history wait with no live subscription.
+    const MAX_JOIN_RETRIES = 8;
+    const RETRY_BASE_DELAY_MS = 1_000;
+    const RETRY_MAX_DELAY_MS = 30_000;
+
+    for (let attempt = 0; attempt < MAX_JOIN_RETRIES; attempt++) {
+      if (this.destroyed) {
+        return;
+      }
+
+      let joinedSub: RepoRoomSubscription | null = null;
+      try {
+        joinedSub = await this.repo.joinDocRoom(this.roomId);
+        if (this.destroyed) {
+          joinedSub.unsubscribe();
+          return;
+        }
+
+        // All detached-sensitive reads go through the 'streams' binding: the
+        // classic surface hides 'detached' (reports it as 'disconnected') and
+        // throws on a room with no routed transports at all.
+        const binding = streamsRoomBinding(joinedSub);
+        this.docSub = joinedSub;
+        this.docBinding = binding;
+        this.attachDocRoomStatusSource(binding);
+        // No transport attached (deliberately offline): the room stays pending
+        // and `firstSyncedWithRemote` cannot settle. Skip the bounded wait
+        // instead of burning the timeout; loro-repo resumes the sync when a
+        // transport attaches later.
+        if (binding.status === 'detached') {
+          return;
+        }
+        // Best effort: a timeout continues offline-first, so this keeps a
+        // short budget rather than SYNC_CONFIRMATION_TIMEOUT_MS.
+        const syncDocTimeoutMs = readTimeoutEnv('LODY_LORO_SYNC_DOC_TIMEOUT_MS', 8_000);
+        const timeoutMessage = `Timeout waiting for session doc initial sync (room=${this.roomId})`;
+        await withTimeout(binding.firstSyncedWithRemote, syncDocTimeoutMs, timeoutMessage);
+        return; // Success
+      } catch (error) {
+        const errMsg = formatErrorMessage(error);
+        const timedOut =
+          error instanceof Error &&
+          error.message === `Timeout waiting for session doc initial sync (room=${this.roomId})`;
+
+        if (timedOut) {
+          this.logger.debug(
+            `[${this.sessionId}] Session doc initial sync timed out, continuing offline-first; room recovery is managed by loro-repo: ${errMsg}`
+          );
+          return;
+        }
+
+        // Only retry when joinDocRoom itself failed before returning a room subscription.
+        // Initial sync recovery for returned subscriptions is handled by loro-repo.
+        if (!joinedSub && attempt < MAX_JOIN_RETRIES - 1) {
+          const delayMs = Math.min(RETRY_BASE_DELAY_MS * Math.pow(2, attempt), RETRY_MAX_DELAY_MS);
+          this.logger.debug(
+            `[${this.sessionId}] joinDocRoom failed (attempt ${attempt + 1}/${MAX_JOIN_RETRIES}), retrying in ${delayMs}ms: ${errMsg}`
+          );
+          // Use unref() so the timer doesn't keep the process alive during fast cleanup
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delayMs);
+            if (typeof timer === 'object' && 'unref' in timer) {
+              timer.unref();
+            }
+          });
+          if (this.destroyed) {
+            return;
+          }
+          continue;
+        }
+
+        this.logger.debug(
+          `[${this.sessionId}] Session doc initial sync unavailable, continuing offline-first; room recovery is managed by loro-repo: ${errMsg}`
+        );
+        // Report stream_not_found errors to error tracking for root cause analysis.
+        if (errMsg.includes('stream_not_found')) {
+          void captureException(error, {
+            component: 'loro-doc-sync',
+            extra: {
+              sessionId: this.sessionId,
+              roomId: this.roomId,
+              errorMessage: errMsg,
+            },
+          });
+        }
+        return;
+      }
+    }
+  }
+
+  /**
+   * Shallow user-turn index for control writes that need a history precondition
+   * synchronously (ACP runtime config must stay targeted). Reads only `role`/`id`
+   * scalars, never a turn body.
+   */
+  private shallowUserTurns(): { indexById: Map<string, number>; latestIndex: number } {
+    const indexById = new Map<string, number>();
+    let latestIndex = -1;
+    const list = this.handle?.doc.getList('history');
+    if (!list) return { indexById, latestIndex };
+    for (let index = 0; index < list.length; index += 1) {
+      const value = list.get(index);
+      if (!isContainer(value) || value.kind() !== 'Map') continue;
+      const map = value as LoroMap;
+      if (map.get('role') !== 'user') continue;
+      const id = map.get('id');
+      if (typeof id === 'string') indexById.set(id, index);
+      latestIndex = index;
+    }
+    return { indexById, latestIndex };
+  }
+
+  private shallowLatestTurnId(role: 'user' | 'assistant'): string | undefined {
+    const list = this.handle?.doc.getList('history');
+    if (!list) return undefined;
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const value = list.get(index);
+      if (!isContainer(value) || value.kind() !== 'Map') continue;
+      const map = value as LoroMap;
+      if (map.get('role') !== role) continue;
+      const id = map.get('id');
+      if (typeof id === 'string') return id;
+    }
+    return undefined;
+  }
+
+  /** Control state only. Full history is an explicit sessionData.history.readAll(). */
+  async getDocState(): Promise<Omit<SessionDocMeta, 'history'> | undefined> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const state = this.mirror.getState();
+
+    return {
+      session: state.session,
+      mq: state.mq as SessionDocMeta['mq'],
+      humanInputReceipts: state.humanInputReceipts as SessionDocMeta['humanInputReceipts'],
+      cancelRequest: state.cancelRequest as SessionDocMeta['cancelRequest'],
+      forkOperation: state.forkOperation as SessionDocMeta['forkOperation'],
+      notification: state.notification,
+      preview: state.preview as SessionDocMeta['preview'],
+      externalHistoryCursor: state.externalHistoryCursor as SessionDocMeta['externalHistoryCursor'],
+      acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
+    };
+  }
+
+  /** Trusted human send only; generic history writes/imports never author this outbox. */
+  recordHumanInputReceipt(inputId: string, userId: string): void {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    if (this.mirror.getState().humanInputReceipts?.[inputId]?.userId === userId) return;
+    this.mirror.setState((draft) => {
+      draft.humanInputReceipts ??= {};
+      draft.humanInputReceipts[inputId] = { userId };
+    });
+  }
+
+  async waitUntilSynced(options: { timeoutMs?: number } = {}): Promise<boolean> {
+    const binding = this.docBinding;
+    if (!binding) {
+      return false;
+    }
+
+    // A room that is reconnecting/disconnected/errored cannot confirm pending
+    // writes within any bounded wait — recovery is loro-repo's job on its own
+    // schedule. 'detached' means the 'streams' transport is not attached at
+    // all (deliberately offline), which cannot confirm either. Answer "not
+    // confirmed" immediately instead of burning the timeout on every call
+    // while offline. 'connecting' is excluded: a healthy first join can still
+    // complete within the wait.
+    const status = binding.status;
+    if (
+      status === 'reconnecting' ||
+      status === 'disconnected' ||
+      status === 'error' ||
+      status === 'detached'
+    ) {
+      this.logger.debug(
+        `[${this.sessionId}] Skipping session doc sync wait: doc room is ${status} (room=${this.roomId})`
+      );
+      return false;
+    }
+
+    const timeoutMs =
+      options.timeoutMs ?? readTimeoutEnv('LODY_LORO_WAIT_DOC_SYNC_TIMEOUT_MS', 4_000);
+    const timeoutMessage = `Timeout waiting for session doc pending writes (room=${this.roomId})`;
+
+    try {
+      await withTimeout(binding.waitUntilSynced(), timeoutMs, timeoutMessage);
+      return true;
+    } catch (error) {
+      this.logger.debug(
+        `[${this.sessionId}] Session doc pending writes were not confirmed before continuing: ${formatErrorMessage(
+          error
+        )}`
+      );
+      return false;
+    }
+  }
+
+  async getMetaState(): Promise<SessionMeta | undefined> {
+    return await getAliveDocMeta<SessionMeta>(this.repo, this.roomId);
+  }
+
+  /** Copied fork target only: retain files/history and retire controls without saga compensation. */
+  async retireRestoredForkTarget(
+    marker: import('../../session/session-fork-operation-store').SessionForkOperationMarker,
+    restoredAt: number,
+    preserve: (snapshot: RestoredForkTargetSnapshot) => Promise<void>
+  ): Promise<{ sessionId: SessionId; state: 'completed' | 'failed' | 'interrupted' | 'empty'; hidden: boolean }> {
+    if (!this.mirror || !this.offlineRestoreReady || this.docSub || this.docBinding || this.historyAutoReadHandle || marker.targetSessionId !== this.sessionId) throw new Error('Fork retirement requires its isolated offline target');
+    z.number().int().nonnegative().max(8_640_000_000_000_000).parse(restoredAt);
+    const readMetadata = async () => { const meta = await this.getMetaState(); return meta && Object.keys(meta).length ? meta : undefined; };
+    const metadata = structuredClone(await readMetadata()), control = structuredClone(await this.getDocState());
+    if (!control || (control.session?.id !== undefined && control.session.id !== this.sessionId)) throw new Error('Restored fork control identity is unavailable');
+    // Roost may have projection-only metadata before the fork publishes its identity.
+    const published = metadata?.id !== undefined || metadata?.userId !== undefined || metadata?.machineId !== undefined;
+    if (metadata && ((published && (metadata.id !== this.sessionId || metadata.userId !== marker.cleanup.requesterUserId || metadata.machineId !== marker.machineId)) || (marker.historyBackend && metadata.historyBackend && marker.historyBackend !== metadata.historyBackend))) throw new Error('Restored fork target owner or backend is unknown');
+    const raw = control.forkOperation;
+    const operation = raw && Object.keys(raw).length ? SessionForkOperationSchema.parse(raw) : undefined;
+    if (operation && (operation.id !== marker.operationId || operation.requestedByUserId !== marker.cleanup.requesterUserId || operation.targetContext !== 'new-worktree')) throw new Error('Restored fork marker and target disagree');
+    const historyBackend = metadata?.historyBackend ?? marker.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND;
+    const backend = await createSessionBackend(this, { historyBackend });
+    const originTurn = await backend.readTurn(`session-fork-origin:${this.sessionId}`);
+    if (originTurn.state !== 'ready' && originTurn.state !== 'missing') throw new Error('Restored fork origin history is unavailable');
+    let origin: RestoredForkTargetSnapshot['origin'];
+    if (originTurn.state === 'ready') {
+      const originNotice = z.object({ type: z.literal('system_notice'), name: z.literal('session_fork_origin'), meta: z.object({ sourceSessionId: z.string().min(1), sourceTurnId: z.string().min(1) }) }).passthrough();
+      const notice = originTurn.turn.items?.flatMap(item => { const parsed = originNotice.safeParse(item); return parsed.success ? [parsed.data] : []; })[0];
+      if (originTurn.turn.role !== 'system' || !notice) throw new Error('Restored fork origin identity is invalid');
+      origin = notice.meta;
+      if (operation && (origin.sourceSessionId !== operation.sourceSessionId || origin.sourceTurnId !== operation.sourceTurnId)) throw new Error('Restored fork origin does not match its accepted operation');
+    }
+    await preserve(structuredClone({ sessionId: this.sessionId, marker, metadata, control, operation, origin }));
+    if (!isDeepStrictEqual(control, await this.getDocState()) || !isDeepStrictEqual(metadata, await readMetadata()) || !isDeepStrictEqual(originTurn, await backend.readTurn(`session-fork-origin:${this.sessionId}`))) throw new Error('Fork target changed during restore preservation');
+    const state = operation?.state === 'failed' ? 'failed' : origin ? 'completed' : operation ? 'interrupted' : 'empty';
+    if (state === 'interrupted' && operation) this.setForkOperation({ ...operation, state: 'failed', updatedAt: new Date(restoredAt).toISOString(), error: { code: 'INTERNAL_ERROR', message: 'This copied fork was retired during profile restore. Its files and original operation were retained for review; no cleanup was executed.' } });
+    if (state === 'completed') {
+      if (operation) this.setForkOperation(undefined);
+      if (!published) await this.repo.upsertDocMeta(this.roomId, {
+        id: this.sessionId, machineId: marker.machineId as MachineId, userId: marker.cleanup.requesterUserId,
+        title: marker.title, titleSource: 'generated', createdAt: marker.createdAt, lastMessageAt: restoredAt,
+        status: SessionStatusFactory.idle(), isArchived: false, historyBackend,
+        cliType: marker.cleanup.cliType, agentType: marker.cleanup.agentType, agentConfigId: marker.cleanup.agentConfigId as AgentConfigId,
+        project: marker.cleanup.project as ProjectRef, repoFullName: marker.cleanup.repoFullName, baseBranch: marker.cleanup.branch,
+        ...(marker.branchName ? { branchName: marker.branchName } : {}), isWorktree: true,
+      } satisfies SessionMeta);
+    }
+    if (!this.handle) throw new Error('Restored fork target was released');
+    for (const root of ['acpRuntimeConfig', 'externalHistoryCursor', 'cancelRequest']) this.handle.doc.getMap(root).clear();
+    this.handle.doc.commit();
+    await this.repo.flush();
+    return { sessionId: this.sessionId, state, hidden: !published && state !== 'completed' };
+  }
+
+  async verifyRestoredForkTarget(snapshot: RestoredForkTargetSnapshot, state: 'completed' | 'failed' | 'interrupted' | 'empty'): Promise<void> {
+    if (!this.offlineRestoreReady || snapshot.sessionId !== this.sessionId) throw new Error('Fork verification needs its offline target');
+    const operation = this.getForkOperation(), control = await this.getDocState(), metadata = await this.getMetaState();
+    if (Object.keys(control?.acpRuntimeConfig ?? {}).length || Object.keys(control?.externalHistoryCursor ?? {}).length || Object.keys(control?.cancelRequest ?? {}).length) throw new Error('Restored fork runtime controls remain active');
+    const published = metadata?.id !== undefined || metadata?.userId !== undefined || metadata?.machineId !== undefined;
+    if (published && (metadata?.id !== this.sessionId || metadata?.machineId !== snapshot.marker.machineId || metadata?.userId !== snapshot.marker.cleanup.requesterUserId)) throw new Error('Reopened fork owner is unknown');
+    const previouslyPublished = snapshot.metadata?.id !== undefined || snapshot.metadata?.userId !== undefined || snapshot.metadata?.machineId !== undefined;
+    if (!previouslyPublished && state !== 'completed' && published) throw new Error('Unfinished fork was unexpectedly published');
+    if (state === 'interrupted') {
+      if (!snapshot.operation || !operation || operation.state !== 'failed' || operation.id !== snapshot.operation.id) throw new Error('Interrupted fork retirement did not persist');
+      const { state: _oldState, error: _oldError, updatedAt: _oldUpdated, ...before } = snapshot.operation;
+      const { state: _newState, error: _newError, updatedAt: _newUpdated, ...after } = operation;
+      if (!isDeepStrictEqual(before, after)) throw new Error('Restored fork provenance was lost');
+    } else if (state === 'failed') {
+      if (!isDeepStrictEqual(operation, snapshot.operation)) throw new Error('Existing failed fork receipt was changed');
+    } else if (operation) throw new Error('Completed or empty fork still has an old operation');
+    if (state === 'completed') {
+      if (metadata?.id !== this.sessionId || metadata.machineId !== snapshot.marker.machineId || metadata.userId !== snapshot.marker.cleanup.requesterUserId || metadata.status?.type !== 'idle' || metadata.acpSessionId) throw new Error('Completed restored fork was not published idle without an old native binding');
+      const backend = await createSessionBackend(this, { historyBackend: snapshot.marker.historyBackend ?? metadata.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND });
+      const read = await backend.readTurn(`session-fork-origin:${this.sessionId}`);
+      if (read.state !== 'ready' || read.turn.role !== 'system') throw new Error('Completed fork origin was lost');
+      const notice = z.object({ type: z.literal('system_notice'), name: z.literal('session_fork_origin'), meta: z.object({ sourceSessionId: z.string(), sourceTurnId: z.string() }) }).passthrough();
+      const origin = read.turn.items?.flatMap(item => { const parsed = notice.safeParse(item); return parsed.success ? [parsed.data.meta] : []; })[0];
+      if (!isDeepStrictEqual(origin, snapshot.origin)) throw new Error('Completed fork origin provenance changed');
+    }
+  }
+
+  /** Standalone restore staging only; preserve recovery inputs before retiring execution. */
+  async retireRestoredExecution(
+    restorationId: string,
+    restoredAt: number,
+    preserve: (snapshot: RestoredSessionSnapshot) => Promise<void>
+  ): Promise<{ users: number; assistants: number; permissions: number; queued: number; goals: number }> {
+    if (!this.mirror || !this.offlineRestoreReady || this.docSub || this.docBinding || this.historyAutoReadHandle) {
+      throw new Error('Restored execution requires an isolated offline session');
+    }
+    const metadata = await this.getMetaState();
+    const control = await this.getDocState();
+    if (!metadata || !control) throw new Error('Restored session ownership is unavailable');
+    const rawFork = control.forkOperation;
+    const fork = rawFork && Object.keys(rawFork).length ? SessionForkOperationSchema.parse(rawFork) : undefined;
+    if (fork && fork.requestedByUserId !== metadata.userId) throw new Error('Restored published fork requester is unknown');
+    const backend = await createSessionBackend(this, metadata);
+    const queued = await backend.getMessageQueue();
+    const rows = new Map<string, {
+      role: string; pending: boolean; unfinished: boolean;
+      permissions: string[];
+      input?: SessionTurn;
+    }>();
+    let goal: SessionGoalMessage | undefined = (metadata as SessionMeta & SessionLegacyMetaFields).latestGoal ?? undefined;
+    let goalTurnId: string | undefined;
+    const toolItem = z.object({ type: z.literal('tool_call'), permissionRequest: z.unknown().optional() }).passthrough();
+    const permission = z.object({ requestId: z.string().min(1), outcome: PermissionOutcomeSchema.nullish() }).passthrough();
+    const count = await backend.history.count();
+    for (let from = 0; from < count; from += 64) {
+      const page = await backend.history.readRange(from, Math.min(count, from + 64));
+      for (const read of page) {
+        if (read.state === 'missing') continue;
+        if (read.state !== 'ready') throw new Error('Restored history is not fully available');
+        const turn = read.turn;
+        const latestGoal = resolveLatestSessionGoalFromHistory([turn]);
+        if (latestGoal) { goal = latestGoal; goalTurnId = turn.id; }
+        const pending = turn.role === 'user' && (
+          ['prepared', 'pending', 'pending_apply', 'seen', 'processing'].includes(turn.status ?? '') ||
+          (turn.status === undefined && turn.read === false)
+        );
+        rows.set(turn.id, {
+          role: turn.role, pending,
+          input: pending ? turn : undefined,
+          unfinished: turn.role === 'assistant' && turn.finished !== true && typeof turn.endedAt !== 'number',
+          permissions: (turn.items ?? []).flatMap(item => {
+            const parsed = toolItem.safeParse(item);
+            if (!parsed.success || parsed.data.permissionRequest == null) return [];
+            const request = permission.parse(parsed.data.permissionRequest);
+            return request.outcome ? [] : [request.requestId];
+          }),
+        });
+      }
+    }
+    const pendingUserIds = [...rows].filter(([, row]) => row.pending).map(([id]) => id);
+    const pendingInputs = [...rows.values()].flatMap(row => row.input ? [row.input] : []);
+    const unfinishedAssistantIds = [...rows].filter(([, row]) => row.unfinished).map(([id]) => id);
+    await preserve(structuredClone({ sessionId: this.sessionId, metadata, control, queued, goal, goalTurnId, pendingUserIds, pendingInputs, unfinishedAssistantIds }));
+    let permissions = 0;
+    for (const [turnId, row] of rows) for (const requestId of row.permissions) {
+      if (!await backend.respondPermission(requestId, { outcome: 'cancelled' }, { turnId })) {
+        throw new Error('Restored permission could not be retired');
+      }
+      ++permissions;
+    }
+    for (const turnId of pendingUserIds) await backend.applyHistoryAction({ kind: 'user-status', turnId, status: 'canceled' });
+    for (const turnId of unfinishedAssistantIds) await backend.applyHistoryAction({ kind: 'finish-assistant', turnId, endedAt: restoredAt, force: true });
+    const pausedGoal = goal?.status === 'active' ? { ...goal, status: 'paused' as const, updatedAt: restoredAt } : goal;
+    const notice = {
+      id: `profile-restore:${restorationId}:${this.sessionId}`,
+      role: 'system' as const, timestamp: new Date(restoredAt).toISOString(), finished: true,
+      fileDiff: [],
+      items: [{ type: 'text' as const, text: '恢复时已退役旧运行实例及待执行状态。历史和排队输入保留在恢复记录中；继续前请核对，旧输入不会自动重放。' }],
+    };
+    if (pausedGoal && goal?.status === 'active') {
+      await backend.applyHistoryAction({ kind: 'upsert-goal', goal: pausedGoal, fallback: { ...notice, items: [], id: notice.id + ':goal' } });
+    }
+    for (const item of queued) await backend.removeMessageQueueItem(item.$cid);
+    if (fork?.state === 'preparing') {
+      const origin = await backend.readTurn(`session-fork-origin:${this.sessionId}`);
+      if (origin.state !== 'ready' && origin.state !== 'missing') throw new Error('Restored published fork origin is unavailable');
+      const notice = z.object({ type: z.literal('system_notice'), name: z.literal('session_fork_origin'), meta: z.object({ sourceSessionId: z.literal(fork.sourceSessionId), sourceTurnId: z.literal(fork.sourceTurnId) }) }).passthrough();
+      const committed = origin.state === 'ready' && origin.turn.role === 'system' && origin.turn.items?.some(item => notice.safeParse(item).success);
+      this.setForkOperation(committed ? undefined : { ...fork, state: 'failed', updatedAt: new Date(restoredAt).toISOString(), error: { code: 'INTERNAL_ERROR', message: 'The old fork controller was retired during profile restoration. Its history and files were preserved without cleanup.' } });
+    }
+    if (!this.handle) throw new Error('Offline restore document was released');
+    for (const root of ['acpRuntimeConfig', 'externalHistoryCursor', 'cancelRequest']) this.handle.doc.getMap(root).clear();
+    this.handle.doc.commit();
+    await this.repo.upsertDocMeta(this.roomId, {
+      acpSessionId: undefined, externalHistory: undefined,
+      latestUserMsgId: undefined, processingUserMsgId: undefined,
+      steerTurnStatuses: undefined, steerOperationLedger: undefined, queuePromotionLedger: undefined,
+      messageQueueUpdatedAt: undefined, messageQueueUpdateVersion: undefined, messageQueueCheckedAt: undefined,
+      lastCanceledTurn: undefined, awaitingUserSince: undefined,
+      previewConnection: undefined, previewCandidate: undefined,
+      collaborationStopped: true, status: SessionStatusFactory.idle(), latestGoal: undefined,
+    });
+    await backend.appendHistoryTurn(notice);
+    await backend.flushLocalWrites();
+    await this.repo.flush();
+    return { users: pendingUserIds.length, assistants: unfinishedAssistantIds.length, permissions, queued: queued.length, goals: goal?.status === 'active' ? 1 : 0 };
+  }
+
+  async getQueuePromotionRecord(
+    operationId: string
+  ): Promise<SessionQueuePromotionRecord | undefined> {
+    return (await this.getMetaState())?.queuePromotionLedger?.[operationId];
+  }
+
+  /**
+   * Persist queue promotion progress as a bounded receipt. The history and
+   * queue live in different CRDT roots, so this receipt is the recovery point
+   * between those writes. Keeping the last 64 receipts prevents metadata from
+   * growing with the lifetime of a long-running session.
+   */
+  async setQueuePromotionRecord(
+    operationId: string,
+    record: SessionQueuePromotionRecord | undefined
+  ): Promise<void> {
+    const current = await this.getMetaState();
+    const ledger = { ...(current?.queuePromotionLedger ?? {}) };
+    if (record) ledger[operationId] = record;
+    else delete ledger[operationId];
+    const entries = Object.entries(ledger);
+    const bounded = Object.fromEntries(entries.slice(Math.max(0, entries.length - 64)));
+    await this.repo.upsertDocMeta(this.roomId, {
+      queuePromotionLedger: bounded,
+    } satisfies Partial<SessionMeta>);
+  }
+
+  async getSteerTurnStatuses(): Promise<SessionMeta['steerTurnStatuses']> {
+    return (await this.getMetaState())?.steerTurnStatuses;
+  }
+
+  async replaceSteerTurnStatuses(statuses: SessionMeta['steerTurnStatuses']): Promise<void> {
+    await this.repo.upsertDocMeta(this.roomId, {
+      steerTurnStatuses: statuses,
+    } satisfies Partial<SessionMeta>);
+  }
+
+  async getSteerOperationRecord(
+    operationId: string
+  ): Promise<SessionSteerOperationRecord | undefined> {
+    return (await this.getMetaState())?.steerOperationLedger?.[operationId];
+  }
+
+  async getSteerOperationLedger(): Promise<SessionMeta['steerOperationLedger']> {
+    return (await this.getMetaState())?.steerOperationLedger;
+  }
+
+  async setSteerOperationRecord(
+    operationId: string,
+    record: SessionSteerOperationRecord | undefined
+  ): Promise<void> {
+    if (record && record.operationId !== operationId) {
+      throw new Error(`Steer operation id does not match ledger key ${operationId}`);
+    }
+    const current = await this.getMetaState();
+    const ledger = { ...(current?.steerOperationLedger ?? {}) };
+    if (record) ledger[operationId] = record;
+    else delete ledger[operationId];
+
+    const records = Object.entries(ledger);
+    if (records.length > 128) {
+      const settled = records
+        .filter(([, entry]) => entry.phase === 'settled')
+        .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+      for (const [id] of settled.slice(0, Math.max(0, records.length - 128))) delete ledger[id];
+    }
+    await this.repo.upsertDocMeta(this.roomId, {
+      steerOperationLedger: ledger,
+    } satisfies Partial<SessionMeta>);
+  }
+
+  getForkOperation(): SessionForkOperation | undefined {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const parsed = SessionForkOperationSchema.safeParse(this.mirror.getState().forkOperation);
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  setForkOperation(operation: SessionForkOperation | undefined): void {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    if (!operation) {
+      if (!this.handle) {
+        throw new Error('SessionDocument not initialized');
+      }
+      // Loro root containers are permanent. Clear the operation's fields while
+      // keeping the root map available for a later fork on this Session.
+      this.handle.doc.getMap('forkOperation').clear();
+      this.handle.doc.commit();
+      return;
+    }
+    this.mirror.setState((prev) => {
+      prev.forkOperation = operation;
+      return prev;
+    });
+  }
+
+  applyAcpRuntimeConfigPatch(
+    basedOnUserTurnId: string,
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
+    const next = this.acpRuntimeConfigPatchSerial.then(async () => {
+      if (!this.mirror) {
+        throw new Error('SessionDocument not initialized');
+      }
+
+      const durablePatch: SessionAcpRuntimeConfigPatch =
+        patch.configOptionValues === undefined
+          ? patch
+          : {
+              ...patch,
+              configOptionValues: Object.fromEntries(
+                Object.entries(patch.configOptionValues).filter(
+                  ([configId]) => !isSensitiveAcpConfigOptionId(configId)
+                )
+              ),
+            };
+
+      const history = this.sessionBackendInstance?.history ?? this.sessionDataInstance?.history;
+      if (!history) {
+        throw new Error('Session history is not initialized');
+      }
+      const count = await history.count();
+      const rows = await history.readDirectory(0, count);
+      const userTurnIndex = new Map<string, number>();
+      let latestUserTurnIndex = -1;
+      for (const row of rows) {
+        if (row.state !== 'ready' || row.scalars?.role !== 'user' || !row.turnId) continue;
+        userTurnIndex.set(row.turnId, row.position);
+        latestUserTurnIndex = row.position;
+      }
+
+      const state = this.mirror?.getState();
+      if (!state) throw new Error('SessionDocument not initialized');
+      const incomingTurnIndex = userTurnIndex.get(basedOnUserTurnId) ?? -1;
+      if (incomingTurnIndex < 0 || incomingTurnIndex !== latestUserTurnIndex) {
+        return false;
+      }
+
+      const current = state.acpRuntimeConfig as SessionAcpRuntimeConfigSnapshot | undefined;
+      const currentTurnIndex = current ? (userTurnIndex.get(current.basedOnUserTurnId) ?? -1) : -1;
+      if (currentTurnIndex > incomingTurnIndex) {
+        return false;
+      }
+
+      const continuesCurrentSnapshot =
+        current?.acpSessionId === durablePatch.acpSessionId &&
+        current.basedOnUserTurnId === basedOnUserTurnId;
+      const nextWithoutRevision: Omit<SessionAcpRuntimeConfigSnapshot, 'revision'> = {
+        ...(continuesCurrentSnapshot
+          ? {
+              ...(current.modeId !== undefined ? { modeId: current.modeId } : {}),
+              ...(current.modelId !== undefined ? { modelId: current.modelId } : {}),
+              ...(current.configOptionValues !== undefined
+                ? { configOptionValues: current.configOptionValues }
+                : {}),
+            }
+          : {}),
+        ...durablePatch,
+        basedOnUserTurnId,
+      };
+      if (current && acpRuntimeConfigEqual(current, nextWithoutRevision)) {
+        return false;
+      }
+
+      const nextSnapshot: SessionAcpRuntimeConfigSnapshot = {
+        ...nextWithoutRevision,
+        revision: (current?.revision ?? 0) + 1,
+      };
+      this.mirror.setState((prev) => {
+        prev.acpRuntimeConfig = nextSnapshot;
+        return prev;
+      });
+      return true;
+    });
+    this.acpRuntimeConfigPatchSerial = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async markHistoryAsSeen(turnId: string): Promise<void> {
+    this.logger.debug(`Marking session ${this.sessionId} history as seen`);
+    if (this.sessionBackendInstance?.kind === 'roost') {
+      await this.sessionBackendInstance.applyHistoryAction({
+        kind: 'user-status',
+        turnId,
+        status: 'seen',
+      });
+      return;
+    }
+    if (!this.sessionDataInstance) throw new Error('SessionDocument not initialized');
+    this.agentWrites.markTurnSeen(turnId);
+  }
+
+  async markLatestUserHistoryAsSeenIfNeeded(): Promise<void> {
+    const history = this.sessionBackendInstance?.history ?? this.sessionDataInstance?.history;
+    if (!history) {
+      throw new Error('SessionDocument not initialized');
+    }
+
+    const count = await history.count();
+    for (let position = count - 1; position >= 0; position -= 1) {
+      const read = await history.readAt(position);
+      if (read.state !== 'ready' || read.turn.role !== 'user') continue;
+      if (resolveSessionHistoryStatus(read.turn) !== 'pending') return;
+      await this.markHistoryAsSeen(read.turn.id);
+      return;
+    }
+  }
+
+  async setACPSessionId(acpSessionId: ACPSessionId) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    this.logger.debug(`[${this.sessionId}] setACPSessionId: getting current doc meta`);
+    const current = await withSlowOperationWarning(
+      this.repo.getDocMeta(this.roomId),
+      this.logger,
+      'repo.getDocMeta',
+      this.sessionId
+    );
+    if (isLoroRepoDocDeleted(current)) {
+      this.logger.debug(`[${this.sessionId}] setACPSessionId: doc deleted, skipping`);
+      return;
+    }
+    this.logger.debug(
+      `[${this.sessionId}] setACPSessionId: calling upsertDocMeta (acpSessionId=${acpSessionId})`
+    );
+    await withSlowOperationWarning(
+      this.repo.upsertDocMeta(this.roomId, {
+        acpSessionId,
+      }),
+      this.logger,
+      'repo.upsertDocMeta(acpSessionId)',
+      this.sessionId
+    );
+    this.logger.debug(`[${this.sessionId}] setACPSessionId: upsertDocMeta complete`);
+  }
+
+  async setTitle(title: string, source?: SessionTitleSource) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const sanitized = title?.trim();
+    if (!sanitized) {
+      return;
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    const update: Partial<SessionMeta> = {
+      title: sanitized,
+    };
+    if (source) {
+      update.titleSource = source;
+    }
+    await this.repo.upsertDocMeta(this.roomId, update);
+  }
+
+  /**
+   * Sets the title only when the current title may still be replaced, checked at
+   * write time against the latest doc meta: an existing titled meta whose
+   * titleSource is set and not in `allowedSources` blocks the write. This guards
+   * against user renames (source 'user') racing with asynchronous title updates.
+   * Returns true when the title was applied.
+   */
+  async setTitleIfSourceIn(
+    title: string,
+    source: SessionTitleSource,
+    allowedSources: readonly SessionTitleSource[]
+  ): Promise<boolean> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const sanitized = title?.trim();
+    if (!sanitized) {
+      return false;
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return false;
+    const currentMeta = await this.getMetaState();
+    const currentTitle = currentMeta?.title?.trim();
+    const currentSource = currentMeta?.titleSource;
+    if (currentTitle && currentSource && !allowedSources.includes(currentSource)) {
+      return false;
+    }
+    await this.repo.upsertDocMeta(this.roomId, { title: sanitized, titleSource: source });
+    return true;
+  }
+
+  async setRepoFullName(repoFullName: string) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const sanitized = repoFullName?.trim();
+    if (!sanitized) {
+      return;
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    await this.repo.upsertDocMeta(this.roomId, {
+      repoFullName: sanitized,
+    });
+  }
+
+  async setProject(project: ProjectRef) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    await this.repo.upsertDocMeta(this.roomId, { project });
+  }
+
+  async setBranchName(branchName: string) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const sanitized = branchName?.trim();
+    if (!sanitized) {
+      return;
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    await this.repo.upsertDocMeta(this.roomId, {
+      branchName: sanitized,
+    });
+  }
+
+  async setIsWorktree(isWorktree: boolean) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    await this.repo.upsertDocMeta(this.roomId, {
+      isWorktree,
+    });
+  }
+
+  async setBaseBranch(baseBranch: string) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const sanitized = baseBranch?.trim();
+    if (!sanitized) {
+      return;
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    await this.repo.upsertDocMeta(this.roomId, {
+      baseBranch: sanitized,
+    });
+  }
+
+  async setLastMessageAt(timestamp?: number) {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const next =
+      typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : getServerNow();
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    const currentMeta = current?.meta as SessionMeta | undefined;
+    await this.repo.upsertDocMeta(this.roomId, {
+      lastMessageAt: next,
+    });
+    const parentSessionId = currentMeta?.parentSessionId;
+    if (!parentSessionId || parentSessionId === this.sessionId) {
+      return;
+    }
+    await this.setParentLastMessageAt(parentSessionId, next);
+  }
+
+  /**
+   * Clears the "waiting on a human" marker.
+   *
+   * Separate from `setStatus` because the status after a permission resolves is
+   * conditional (running is only restored while active presence is still owned
+   * locally), while the marker must be cleared on every resolution path.
+   */
+  async clearAwaitingUser() {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    const currentMeta = current?.meta as SessionMeta | undefined;
+    if (currentMeta?.awaitingUserSince === undefined) {
+      return;
+    }
+    await this.repo.upsertDocMeta(this.roomId, { awaitingUserSince: undefined });
+  }
+
+  private async setParentLastMessageAt(parentSessionId: SessionId, timestamp: number) {
+    const parentRoomId = getSessionRoomId(parentSessionId);
+    const parent = await this.repo.getDocMeta(parentRoomId);
+    if (isLoroRepoDocDeleted(parent)) return;
+    const parentMeta = parent?.meta as SessionMeta | undefined;
+    const parentLastMessageAt =
+      typeof parentMeta?.lastMessageAt === 'number' && Number.isFinite(parentMeta.lastMessageAt)
+        ? parentMeta.lastMessageAt
+        : null;
+    if (parentLastMessageAt !== null && parentLastMessageAt >= timestamp) {
+      return;
+    }
+    await this.repo.upsertDocMeta(parentRoomId, {
+      lastMessageAt: timestamp,
+    });
+  }
+
+  async setContextWindowUsage(usage: SessionContextWindowUsage): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const size = usage.size;
+    const used = usage.used;
+    if (!Number.isFinite(size) || !Number.isFinite(used) || size < 0 || used < 0) {
+      return;
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    const currentUsage = (current?.meta as SessionMeta | undefined)?.contextWindowUsage;
+    if (currentUsage && currentUsage.size === size && currentUsage.used === used) {
+      return;
+    }
+    await this.repo.upsertDocMeta(this.roomId, {
+      contextWindowUsage: {
+        size,
+        used,
+      },
+    });
+  }
+
+  async getStatus(): Promise<SessionStatus | undefined> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const meta = await getAliveDocMeta<SessionMeta>(this.repo, this.roomId);
+    return meta?.status;
+  }
+
+  async isChat(): Promise<boolean> {
+    if (!this.mirror) {
+      return false;
+    }
+    const meta = await getAliveDocMeta<SessionMeta>(this.repo, this.roomId);
+    return !!meta?.acpSessionId;
+  }
+
+  /**
+   * `extraPatch` lets callers fold additional meta fields into the same
+   * upsert as the status transition (e.g. dispatch pointers at turn start),
+   * avoiding a chain of sequential doc-meta writes on the latency-critical path.
+   */
+  async setStatus(status: SessionStatus, extraPatch?: Partial<SessionMeta>) {
+    if (!this.mirror) {
+      throw new Error('Mirror not initialized');
+    }
+    this.logger.debug(
+      `[${this.sessionId}] setStatus: getting current doc meta (status.type=${status.type})`
+    );
+    const current = await withSlowOperationWarning(
+      this.repo.getDocMeta(this.roomId),
+      this.logger,
+      'repo.getDocMeta',
+      this.sessionId
+    );
+    if (isLoroRepoDocDeleted(current)) {
+      this.logger.debug(`[${this.sessionId}] setStatus: doc deleted, skipping`);
+      return;
+    }
+    this.logger.debug(
+      `[${this.sessionId}] setStatus: calling upsertDocMeta (status.type=${status.type})`
+    );
+    const patch: Partial<SessionMeta> = { ...extraPatch, status };
+    if (status.type !== 'idle') {
+      patch.lastRunningSeen = getServerNow();
+    }
+    await withSlowOperationWarning(
+      this.repo.upsertDocMeta(this.roomId, patch),
+      this.logger,
+      `repo.upsertDocMeta(status=${status.type})`,
+      this.sessionId
+    );
+    this.logger.debug(`[${this.sessionId}] setStatus: upsertDocMeta complete`);
+  }
+
+  /** Publish the latest terminal projection, not a delivery queue. The UUID
+   * index makes only this changed document discoverable without history scans.
+   */
+  async publishTerminalNotification(notification: TerminalNotification): Promise<void> {
+    if (!this.mirror) throw new Error('Mirror not initialized');
+    terminalNotificationSchema.parse(notification);
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (!current || isLoroRepoDocDeleted(current)) return;
+    this.mirror.setState((prev) => ({
+      ...prev,
+      notification: {
+        ...notification,
+        presentation: notification.presentation
+          ? {
+              kind: notification.presentation.kind,
+              conversationTitle: notification.presentation.conversationTitle,
+              scheduleName: notification.presentation.scheduleName,
+              projectName: notification.presentation.projectName,
+              pullRequestNumber: notification.presentation.pullRequestNumber,
+            }
+          : undefined,
+      },
+    }));
+    // Commit the control document before exposing its activation index. This is
+    // best effort across independently synced documents, not a delivery barrier.
+    this.handle?.doc.commit();
+    await this.repo.upsertDocMeta(this.roomId, { notificationId: notification.id });
+  }
+
+  async getPreviewState(): Promise<SessionPreviewDocState | undefined> {
+    if (!this.mirror) {
+      return undefined;
+    }
+    return this.mirror.getState().preview as SessionPreviewDocState | undefined;
+  }
+
+  async setPreviewState(preview: SessionPreviewDocState): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('Mirror not initialized');
+    }
+    this.mirror.setState((prev) => ({
+      ...prev,
+      preview,
+    }));
+  }
+
+  async getExternalHistoryCursor(): Promise<SessionExternalHistoryCursorDocState | undefined> {
+    if (!this.mirror) {
+      return undefined;
+    }
+    return this.mirror.getState().externalHistoryCursor as
+      | SessionExternalHistoryCursorDocState
+      | undefined;
+  }
+
+  async setExternalHistoryCursor(cursor: SessionExternalHistoryCursorDocState): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('Mirror not initialized');
+    }
+    this.mirror.setState((prev) => ({
+      ...prev,
+      externalHistoryCursor: cursor,
+    }));
+  }
+
+  /**
+   * Get the plan from the latest assistant entry in history.
+   * Plan is now stored per-turn on each history entry, not at the root level.
+   */
+  async getPlan(): Promise<SessionPlanEntry[]> {
+    const history = this.sessionBackendInstance?.history ?? this.sessionData.history;
+    const entry = await readLatestTurn(history, 'assistant');
+    if (!entry) {
+      return [];
+    }
+    return (entry.plan ?? []) as SessionPlanEntry[];
+  }
+
+  async addPullRequest(prMeta: SessionPullRequestMeta): Promise<void> {
+    const summary = normalizeSessionPullRequestMeta(prMeta);
+    if (!summary) return;
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    const existingMeta = current?.meta as SessionMeta | undefined;
+    const existing = (existingMeta?.pullRequests ?? []).flatMap((item) => {
+      const parsed = normalizeSessionPullRequestMeta(item);
+      return parsed ? [parsed] : [];
+    });
+    const filtered = existing.filter((item) => item.url !== summary.url);
+    const updated = [...filtered, summary];
+
+    await this.repo.upsertDocMeta(this.roomId, {
+      pullRequests: updated,
+    });
+  }
+
+  /**
+   * Append a user turn and publish its dispatch pointer as ONE operation.
+   *
+   * Both writes are a single fact — "this turn is waiting to run" — split across
+   * two documents, because the pointer lives in workspace meta (the activation
+   * index startup scans) and so cannot be derived from history. Pairing them by
+   * convention leaves every producer one forgotten line from a turn that runs
+   * without advancing `latestUserMsgId`; see `../../session/AGENTS.md` for what
+   * that costs. History is written first so the content lands before the pointer
+   * that advertises it, and `lastMissingHistoryUserMsgId` is left alone: clearing
+   * it belongs to producers that first supersede the acknowledged entry.
+   */
+  async appendUserTurn(entry: SessionHistoryInput): Promise<void> {
+    if (entry.role !== 'user') {
+      throw new Error(
+        `appendUserTurn requires a user entry, received role "${entry.role}" for ${entry.id}`
+      );
+    }
+    if (this.sessionBackendInstance?.kind === 'roost') {
+      await this.sessionBackendInstance.appendUserTurn(entry);
+      return;
+    }
+    // Queue promotion is a dispatch producer: append through the domain command
+    // (which validates before writing), then publish the activation pointer.
+    await this.sessionData.commands.appendTurn(entry as unknown as SessionTurn);
+    await this.publishUserTurnActivation(entry.id);
+  }
+
+  async publishUserTurnActivation(userTurnId: string): Promise<void> {
+    await this.repo.upsertDocMeta(this.roomId, {
+      latestUserMsgId: userTurnId,
+    } satisfies Partial<SessionMeta>);
+  }
+
+  /** Return stable persisted ordering metadata for one assistant turn. */
+  getAssistantHistoryEntryTurnStorageMetadata(
+    turnId: string
+  ): { readonly capturedAtMs: number; readonly orderKey: string } | undefined {
+    if (!this.handle) {
+      throw new Error('SessionDocument not initialized');
+    }
+
+    const historyList = this.handle.doc.getList('history') as LoroList<LoroMap>;
+    for (let index = historyList.length - 1; index >= 0; index -= 1) {
+      const entry = historyList.get(index) as LoroMap | undefined;
+      if (!entry || entry.get('role') !== 'assistant' || entry.get('id') !== turnId) continue;
+      const userTurnId = entry.get('userTurnId');
+      let timestamp = entry.get('timestamp');
+      if (typeof userTurnId === 'string') {
+        for (let userIndex = index - 1; userIndex >= 0; userIndex -= 1) {
+          const userEntry = historyList.get(userIndex) as LoroMap | undefined;
+          if (userEntry?.get('role') !== 'user' || userEntry.get('id') !== userTurnId) continue;
+          timestamp = userEntry.get('timestamp');
+          break;
+        }
+      }
+      if (typeof timestamp !== 'string') return undefined;
+      const capturedAtMs = Date.parse(timestamp);
+      if (!Number.isSafeInteger(capturedAtMs) || capturedAtMs < 0) return undefined;
+      return {
+        capturedAtMs,
+        orderKey: `${capturedAtMs.toString().padStart(16, '0')}:${this.sessionId}:${index
+          .toString()
+          .padStart(10, '0')}:${turnId}`,
+      };
+    }
+    return undefined;
+  }
+
+  /**
+   * Set the plan on the latest assistant entry in history.
+   * Plan is now stored per-turn on each history entry, not at the root level.
+   */
+  async setPlan(entries: SessionPlanEntry[]) {
+    if (!this.mirror) {
+      throw new Error('Mirror not initialized');
+    }
+    if (this.sessionBackendInstance?.kind === 'roost') {
+      await this.sessionBackendInstance.setPlan(entries);
+      return;
+    }
+    const id = this.shallowLatestTurnId('assistant');
+    if (!id) return;
+    await this.agentWrites.setTurnField(id, 'plan', setFieldTo(entries));
+  }
+
+  async getMessageQueue(): Promise<MessageQueueItem[]> {
+    if (!this.mirror) {
+      return [];
+    }
+    return (this.mirror.getState().mq ?? []) as MessageQueueItem[];
+  }
+
+  async peekReadyMessageQueue(): Promise<MessageQueueItem | null> {
+    if (!this.mirror) {
+      return null;
+    }
+
+    const queue = (this.mirror.getState().mq ?? []) as MessageQueueItem[];
+    if (queue.length === 0) {
+      return null;
+    }
+
+    const first = queue[0];
+    if (first?.isEditing) {
+      // The editing client may never get a chance to clear `isEditing` (hard close,
+      // crash, killed tab). Treat `editingStartedAt` as a lease; once it expires we
+      // dispatch the message anyway so the queue can't get stuck forever. A missing
+      // `editingStartedAt` (e.g. items written by older clients) is treated as expired.
+      const startedAt = first.editingStartedAt ?? 0;
+      const editingAge = getServerNow() - startedAt;
+      if (editingAge < EDITING_LEASE_MS) {
+        return null;
+      }
+    }
+
+    return first ?? null;
+  }
+
+  async popMessageQueue(): Promise<MessageQueueItem | null> {
+    const first = await this.peekReadyMessageQueue();
+    if (!first) return null;
+    await this.removeMessageQueueItem(first.$cid);
+    return first;
+  }
+
+  async pushMessageQueue(item: Omit<MessageQueueItem, '$cid'>): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+
+    this.mirror.setState((prev) => {
+      const mq = (prev.mq ?? []) as MessageQueueItem[];
+      const operationId =
+        item.operationId ??
+        (typeof item.userTurnId === 'string' && item.userTurnId.trim().length > 0
+          ? `queue:${item.userTurnId.trim()}`
+          : undefined);
+      // @ts-ignore - mq is read-only in type but writable at runtime
+      prev.mq = [...mq, { ...item, ...(operationId ? { operationId } : {}) }];
+      return prev;
+    });
+  }
+
+  async removeMessageQueueItem(cid: string): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+
+    this.mirror.setState((prev) => {
+      const mq = (prev.mq ?? []) as MessageQueueItem[];
+      // @ts-ignore - mq is read-only in type but writable at runtime
+      prev.mq = mq.filter((item: MessageQueueItem) => item.$cid !== cid);
+      return prev;
+    });
+  }
+
+  /**
+   * Replace the fields of the message-queue item identified by `$cid`. The
+   * caller supplies the fully-resolved next field set (the renderer resolves its
+   * updater function to a concrete value before sending the intent), so this is a
+   * full replacement of the item's non-`$cid` fields — matching the single-author
+   * write-intent contract (`session-mq-update`).
+   */
+  async updateMessageQueueItem(cid: string, patch: Partial<MessageQueueItem>): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    this.mirror.setState((prev) => {
+      const mq = (prev.mq ?? []) as MessageQueueItem[];
+      // @ts-ignore - mq is read-only in type but writable at runtime
+      prev.mq = mq.map((item: MessageQueueItem) =>
+        item.$cid === cid ? ({ ...item, ...patch, $cid: item.$cid } as MessageQueueItem) : item
+      );
+      return prev;
+    });
+  }
+
+  /**
+   * Reorder the message queue to the given `$cid` order. `orderedCids` is the full
+   * resulting order from the renderer (`session-mq-reorder`); items whose `$cid`
+   * is absent from the list are dropped to the end in their existing relative
+   * order (defensive — the renderer always sends the complete set).
+   */
+  async reorderMessageQueue(orderedCids: readonly string[]): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    this.mirror.setState((prev) => {
+      const mq = (prev.mq ?? []) as MessageQueueItem[];
+      const byCid = new Map(mq.map((item) => [item.$cid, item] as const));
+      const ordered: MessageQueueItem[] = [];
+      for (const cid of orderedCids) {
+        const item = byCid.get(cid);
+        if (item) {
+          ordered.push(item);
+          byCid.delete(cid);
+        }
+      }
+      for (const item of mq) {
+        if (item.$cid !== undefined && byCid.has(item.$cid)) {
+          ordered.push(item);
+        }
+      }
+      // @ts-ignore - mq is read-only in type but writable at runtime
+      prev.mq = ordered;
+      return prev;
+    });
+  }
+
+  async destroy(options: { preserveStatus?: boolean } = {}) {
+    if (!this.mirror) {
+      return;
+    }
+
+    await this.modelSummary?.flush();
+    this.destroyed = true;
+    await disposeSessionBackend(this);
+    this.sessionBackendInstance = null;
+
+    this.modelSummary?.dispose();
+    this.modelSummary = null;
+
+    this.historyAutoReadHandle?.dispose();
+    this.historyAutoReadHandle = null;
+
+    const status = await this.getStatus();
+    if (
+      !options.preserveStatus &&
+      (status?.type === 'running' ||
+        status?.type === 'requestPermission' ||
+        status?.type === 'initializing')
+    ) {
+      await this.setStatus(SessionStatusFactory.idle());
+    }
+    // Release the repo room BEFORE evicting the doc. loro-repo binds the
+    // `LoroDoc` instance into a room's transport attachment once, at attach
+    // time, and `unloadDoc` does not detach rooms — so unloading first leaves
+    // every still-attached transport (the cloud one included) syncing the
+    // orphan. Rooms are ref-counted, so if any other holder keeps this room
+    // open that binding never re-attaches and is stranded permanently.
+    // Nothing is lost by releasing first: `setStatus` above writes through
+    // `repo.upsertDocMeta`, i.e. the meta room, not this doc's room.
+    this.docSub?.unsubscribe();
+    this.docSub = null;
+    this.docBinding = null;
+    await this.unloadDocRoom(this.roomId);
+    this.detachDocRoomStatusListener?.();
+    this.detachDocRoomStatusListener = null;
+    this.docRoomStatusListeners.clear();
+    // Invalidate outstanding stored-history snapshot handles: their source is
+    // this store, which is going away. Subsequent use reports `source_closed`.
+    this.sessionDataInstance?.dispose();
+    this.mirror?.dispose();
+    this.mirror = null;
+    this.handle = null;
+  }
+
+  async flushLocalWrites(): Promise<void> {
+    await this.repo.flush();
+  }
+}
+
+const getAliveDocMeta = async <Meta>(repo: LoroRepo, roomId: string): Promise<Meta | undefined> => {
+  const meta = await repo.getDocMeta(roomId);
+  if (!meta || isLoroRepoDocDeleted(meta)) return undefined;
+  return meta.meta as Meta | undefined;
+};
+
+type MachineMetaPatch = Partial<MachineMeta> & Pick<MachineMeta, 'id'>;
+
+export type AcpCapabilityWriteOptions = {
+  signal?: AbortSignal;
+  sessionTitle?: boolean;
+  rateLimits?: LodyRateLimitsCapability;
+  /**
+   * Every model's controls from the adapter's `_meta.lody.modelCapabilities`,
+   * stored in the config's own `acpModelCapability` row. Absent means this
+   * response carried no declaration; the stored row is then left untouched.
+   */
+  modelCapabilities?: Record<string, AcpModelControls>;
+};
+
+const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry): string =>
+  JSON.stringify({
+    cliType: entry.cliType,
+    agentType: entry.agentType,
+    cacheVersion: entry.cacheVersion,
+    provenance: entry.provenance,
+    sourceVersion: entry.sourceVersion,
+    modes: entry.modes,
+    models: entry.models,
+    configOptions: entry.configOptions,
+    modelReasoningEfforts: entry.modelReasoningEfforts,
+    availableCommands: entry.availableCommands,
+    sessionFork: entry.sessionFork,
+    acknowledgedSteer: entry.acknowledgedSteer,
+    sessionTitle: entry.sessionTitle,
+    rateLimits: entry.rateLimits,
+    sessionForkWorktree: entry.sessionForkWorktree,
+  });
+
+export class MachineDocument implements LoroDocument<{}, MachineMeta> {
+  roomId: string;
+  handle: RepoDocHandle | null = null;
+  private rateLimitsUpdateQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    private repo: LoroRepo,
+    private workspaceId: WorkspaceId,
+    private machineId: MachineId,
+    private markMachineFlockDirty?: (reason: string) => void
+  ) {
+    this.roomId = getMachineRoomId(this.machineId);
+  }
+
+  async setMetaState(meta: MachineMetaPatch) {
+    await this.upsertMeta(meta);
+  }
+
+  private async upsertMeta(meta: MachineMetaPatch): Promise<void> {
+    await this.repo.upsertDocMeta(this.roomId, meta as Parameters<LoroRepo['upsertDocMeta']>[1]);
+  }
+
+  async init() {
+    // Machine online/offline state is tracked through heartbeat timestamps.
+  }
+
+  async destroy() {
+    // No cleanup needed
+  }
+
+  async getMetaState(): Promise<MachineMeta | undefined> {
+    return await getAliveDocMeta<MachineMeta>(this.repo, this.roomId);
+  }
+
+  async getDocState() {
+    return undefined;
+  }
+
+  private openMachineFlockDoc() {
+    return this.repo.openFlockDoc(getMachineFlockDocId(this.workspaceId, this.machineId));
+  }
+
+  private enqueueRateLimitsUpdate<T>(operation: () => Promise<T>): Promise<T> {
+    const current = this.rateLimitsUpdateQueue.then(() => operation());
+    this.rateLimitsUpdateQueue = current.then(
+      () => undefined,
+      () => undefined
+    );
+    return current;
+  }
+
+  async updateRateLimits(
+    agentConfigId: AgentConfigId | undefined,
+    cliType: string,
+    limits: RateLimit,
+    shouldWrite: () => boolean = () => true,
+    expectedConfig?: AgentConfigMeta
+  ): Promise<void> {
+    if (!agentConfigId && !isBuiltinAgentType(cliType)) return;
+    return this.enqueueRateLimitsUpdate(async () => {
+      const limitId = ((limits as { limitId?: string }).limitId ?? cliType).trim() || cliType;
+      const handle = await this.openMachineFlockDoc();
+      if (!shouldWrite()) return;
+      if (expectedConfig) {
+        const current = getMachineFlockAgentConfigs(
+          readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
+        )[expectedConfig.id];
+        if (!current || JSON.stringify(current) !== JSON.stringify(expectedConfig)) return;
+      }
+      const changed = writeMachineFlockRowToFlock(handle.flock, {
+        key: agentConfigId
+          ? machineFlockKeys.rateLimit(agentConfigId, cliType, limitId)
+          : machineFlockKeys.legacyRateLimit(cliType as CliType, limitId),
+        value: limits,
+      });
+      if (changed) {
+        await this.repo.flush();
+        if (this.markMachineFlockDirty) {
+          this.markMachineFlockDirty('rate-limit-update');
+        } else {
+          await handle.syncOnce().catch(() => undefined);
+        }
+      }
+    });
+  }
+
+  async updateAcpCapabilities(
+    configId: AgentConfigId,
+    cliType: AgentConfigCliType,
+    agentType: string,
+    modes: AcpModeSummary[],
+    models: AcpModelSummary[],
+    configOptions: AcpConfigOptionSummary[] | undefined,
+    availableCommands: AcpCommandSummary[] | undefined,
+    sessionFork: boolean,
+    sourceVersion: string,
+    modelReasoningEfforts?: Record<string, string[]>,
+    acknowledgedSteer = false,
+    goalActions?: SessionGoalAction[],
+    options: AcpCapabilityWriteOptions = {}
+  ): Promise<AcpCapabilityCacheEntry> {
+    options.signal?.throwIfAborted();
+    const normalizedModes = modes.map((mode) => ({
+      id: mode.id,
+      name: mode.name,
+      description: mode.description ?? undefined,
+    }));
+    const normalizedModels = models.map((model) => ({
+      modelId: model.modelId,
+      name: model.name ?? model.modelId,
+      description: model.description ?? undefined,
+    }));
+    const entry: AcpCapabilityCacheEntry = {
+      cliType,
+      agentType,
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime',
+      sourceVersion,
+      modes: normalizedModes,
+      models: normalizedModels,
+      configOptions: configOptions?.length ? configOptions : undefined,
+      availableCommands: availableCommands?.length ? availableCommands : undefined,
+      sessionFork,
+      acknowledgedSteer,
+      goalActions: goalActions?.length ? goalActions : undefined,
+      sessionTitle: options.sessionTitle,
+      rateLimits: options.rateLimits,
+      sessionForkWorktree: sessionFork,
+      modelReasoningEfforts:
+        modelReasoningEfforts && Object.keys(modelReasoningEfforts).length > 0
+          ? modelReasoningEfforts
+          : undefined,
+      fetchedAt: getServerNow(),
+    };
+    const handle = await this.openMachineFlockDoc();
+    options.signal?.throwIfAborted();
+    const capabilityKey = getAcpCapabilityCacheKey(configId);
+    // Reads the stored row alone, without per-model controls, so the
+    // comparison below sees exactly what was written.
+    const existing = getMachineFlockAcpCapabilities(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
+    )[capabilityKey];
+    // The per-model row holds no timestamp, so an unchanged declaration is
+    // skipped by the row comparison and costs no write or sync.
+    const modelCapabilitiesChanged =
+      options.modelCapabilities !== undefined &&
+      writeMachineFlockRowToFlock(handle.flock, {
+        key: machineFlockKeys.acpModelCapability(configId),
+        value: { version: 1, sourceVersion, models: options.modelCapabilities },
+      });
+    const capabilityUnchanged =
+      existing &&
+      serializeAcpCapabilityWithoutFetchTime(existing) ===
+        serializeAcpCapabilityWithoutFetchTime(entry) &&
+      // Unchanged content is still rewritten once it is old enough: the refresh
+      // cache trusts `fetchedAt`, and an entry never renewed would expire once
+      // and then miss on every later request, re-probing forever.
+      !shouldRenewAcpCapabilityFetchTime(existing, entry.fetchedAt);
+    options.signal?.throwIfAborted();
+    const changed =
+      !capabilityUnchanged &&
+      writeMachineFlockRowToFlock(handle.flock, {
+        key: machineFlockKeys.acpCapability(configId),
+        value: entry,
+      });
+    if (changed || modelCapabilitiesChanged) {
+      await this.repo.flush();
+      if (this.markMachineFlockDirty) {
+        this.markMachineFlockDirty('acp-capability-update');
+      } else {
+        await handle.syncOnce().catch(() => undefined);
+      }
+    }
+    return (capabilityUnchanged ? existing : undefined) ?? entry;
+  }
+
+  async getAcpCapabilities(configId: AgentConfigId): Promise<AcpCapabilityCacheEntry | undefined> {
+    const key = getAcpCapabilityCacheKey(configId);
+    const handle = await this.openMachineFlockDoc();
+    const flockCapabilities = getMachineFlockAcpCapabilities(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
+    );
+    return flockCapabilities[key];
+  }
+}

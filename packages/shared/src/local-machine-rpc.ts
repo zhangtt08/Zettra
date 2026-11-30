@@ -1,0 +1,471 @@
+import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import {
+  IosSimulatorCommandSchema,
+  IosSimulatorRequestSchema,
+  IosSimulatorResponseSchema,
+} from './ios-simulator';
+import { isWorkspaceMcpServerMeta, type WorkspaceMcpServerMeta } from './workspace-mcp';
+import { LocalFileResolutionSchema } from './local-file-preview';
+import { MachinePiExtensionsResponseSchema } from './pi-extensions';
+import { z } from 'zod';
+import { SESSION_GOAL_ACTIONS } from './goal';
+import {
+  CodeCollabV2ErrorSchema,
+  CodeCollabV2FileIndexRequestSchema,
+  CodeCollabV2FileIndexSnapshotSchema,
+  CodeCollabV2InitDirectoryOkSchema,
+  CodeCollabV2InitDirectoryRequestSchema,
+  CodeCollabV2LspUnsupportedSchema,
+  CodeCollabV2OpenAllChangesDiffRequestSchema,
+  CodeCollabV2OpenAllChangesDiffResponseSchema,
+  CodeCollabV2OpenCurrentDiffRequestSchema,
+  CodeCollabV2OpenCurrentDiffResponseSchema,
+  CodeCollabV2OpenTextOkSchema,
+  CodeCollabV2OpenTextRequestSchema,
+  CodeCollabV2OpenTurnDiffRequestSchema,
+  CodeCollabV2OpenTurnDiffResponseSchema,
+  CodeCollabV2RefreshTextRequestSchema,
+  CodeCollabV2RefreshTextResponseSchema,
+  CodeCollabV2SaveTextRequestSchema,
+  CodeCollabV2SaveTextResponseSchema,
+} from './code-collab';
+import { FilePreviewV3RequestSchema, FilePreviewV3ResponseSchema } from './file-preview';
+import {
+  SessionCancelResponseSchema,
+  SessionDispatchTurnResponseSchema,
+  SessionEditAndResendResponseSchema,
+  SessionEditAndResendSpecSchema,
+  SessionForkResponseSchema,
+  SessionForkSpecSchema,
+  SessionIdSchema,
+  AgentConfigIdSchema,
+  SessionPreparationCancelSpecSchema,
+  SessionPreparationSpecSchema,
+  SessionPrepareCancelResponseSchema,
+  SessionPrepareResponseSchema,
+  SessionPreviewEndpointAcquireResponseSchema,
+  SessionPreviewCreateRequestSchema,
+  SessionPreviewCreateResponseSchema,
+  SessionPreviewRevokeRequestSchema,
+  SessionPreviewRevokeResponseSchema,
+  SessionPreviewStatusRequestSchema,
+  SessionPreviewStatusResponseSchema,
+  SessionPreviewEndpointReleaseResponseSchema,
+  PreviewTargetSchema,
+  SessionSteerResponseSchema,
+  SessionGoalResponseSchema,
+  SessionTerminateResponseSchema,
+} from './message-schemas';
+
+export const LOCAL_MACHINE_RPC_PATH = '/machine-rpc';
+
+const BaseLocalMachineRpcRequestSchema = z
+  .object({
+    machineId: z.string().trim().min(1),
+    workspaceId: z.string().trim().min(1),
+    ownerSessionId: z.string().trim().min(1).optional(),
+    timeoutMs: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export const SessionActiveInvocationContextResultSchema = z.discriminatedUnion('active', [
+  z
+    .object({
+      type: z.literal('session/active-invocation-context'),
+      sessionId: SessionIdSchema,
+      active: z.literal(false),
+      nativeWork: z.enum(['running', 'background']).nullable().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/active-invocation-context'),
+      sessionId: SessionIdSchema,
+      active: z.literal(true),
+      requesterUserId: z.string().trim().min(1),
+      sourceTurnId: z.string().trim().min(1),
+      inputConfig: z.record(z.string(), z.unknown()),
+      notificationOriginTurnIds: z.array(z.string().min(1)).optional(),
+      notificationProvenancePending: z.boolean().optional(),
+    })
+    .strict(),
+]);
+export type SessionActiveInvocationContextResult = z.infer<
+  typeof SessionActiveInvocationContextResultSchema
+>;
+
+export const SessionActivityIndexResultSchema = z
+  .object({
+    type: z.literal('session/activity-index'),
+    asOf: z.string().min(1),
+    revision: z.number().int().nonnegative(),
+    rows: z
+      .array(
+        z
+          .object({
+            sessionId: z.string().trim().min(1).max(200),
+            workspaceId: z.string().trim().min(1).max(200).optional(),
+            configId: z.string().min(1).max(200).optional(),
+            projectId: z.string().min(1).max(200).optional(),
+            state: z.enum(['running', 'blocked', 'paused']),
+            sources: z.array(z.enum(['liveTurnContext', 'inboxRow', 'sessionMeta'])).min(1).max(3),
+            authority: z.enum(['live', 'durable', 'metadata']),
+            turnId: z.string().min(1).max(200).optional(),
+            inputId: z.string().min(1).max(300).optional(),
+            executionId: z.string().min(1).max(300).optional(),
+            sinceMs: z.number().int().nonnegative().optional(),
+            inconsistent: z.literal(true).optional(),
+            conflict: z.record(z.string().min(1), z.enum(['running', 'blocked', 'paused'])).optional(),
+            reason: z.string().min(1).max(120).optional(),
+          })
+          .strict()
+      )
+      .max(2000),
+  })
+  .strict();
+export type SessionActivityIndexResult = z.infer<typeof SessionActivityIndexResultSchema>;
+
+export const McpToolListResultSchema = z
+  .object({
+    type: z.literal('mcp/tools'),
+    tools: z.array(z.object({ name: z.string(), description: z.string().optional() })),
+  })
+  .strict();
+export type McpToolListResult = z.infer<typeof McpToolListResultSchema>;
+
+export const SessionToolResultSchema = z
+  .object({
+    type: z.literal('session/tool-result'),
+    content: z.array(z.object({ type: z.literal('text'), text: z.string() }).strict()),
+    isError: z.boolean().optional(),
+  })
+  .strict();
+
+export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('ios-simulator/agent-control'),
+    params: z.object({ sessionId: SessionIdSchema, command: IosSimulatorCommandSchema }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('ios-simulator/control'),
+    params: IosSimulatorRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('mcp/list-tools'),
+    params: z
+      .object({ server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta) })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/call-tool'),
+    params: z
+      .object({
+        sessionId: SessionIdSchema,
+        name: z.string().min(1).max(100),
+        arguments: z
+          .record(z.string(), z.json())
+          .refine(
+            (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 256 * 1024,
+            'Session tool arguments exceed 256 KiB'
+          ),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/get-active-invocation-context'),
+    params: z
+      .object({
+        sessionId: SessionIdSchema,
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/list-activity-index'),
+    params: z.object({}).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/get-file-index'),
+    params: CodeCollabV2FileIndexRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/open-text'),
+    params: CodeCollabV2OpenTextRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/refresh-text'),
+    params: CodeCollabV2RefreshTextRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/save-text'),
+    params: CodeCollabV2SaveTextRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/open-current-diff'),
+    params: CodeCollabV2OpenCurrentDiffRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/open-all-changes-diff'),
+    params: CodeCollabV2OpenAllChangesDiffRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/open-turn-diff'),
+    params: CodeCollabV2OpenTurnDiffRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/init-directory'),
+    params: CodeCollabV2InitDirectoryRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/lsp-definition'),
+    params: z
+      .object({
+        sessionId: z.string().trim().min(1),
+        path: z.string().min(1),
+        line: z.number().int().nonnegative().optional(),
+        character: z.number().int().nonnegative().optional(),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/lsp-references'),
+    params: z
+      .object({
+        sessionId: z.string().trim().min(1),
+        path: z.string().min(1),
+        line: z.number().int().nonnegative().optional(),
+        character: z.number().int().nonnegative().optional(),
+      })
+      .strict(),
+  }).strict(),
+  // File Preview v3 over the same-machine IPC path. Params travel in the clear
+  // here because the socket never leaves the machine.
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('file/preview'),
+    params: FilePreviewV3RequestSchema,
+  }).strict(),
+  // Electron's same-machine preview route. This method deliberately has no
+  // Loro Streams counterpart: the desktop user may inspect any local file,
+  // while remote requests retain File Preview v3's restricted-root policy.
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('file/resolve-local'),
+    params: FilePreviewV3RequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/cancel'),
+    params: z
+      .object({
+        sessionId: SessionIdSchema,
+        turnId: z.string().trim().min(1),
+        cancelId: z.string().uuid().optional(),
+        pauseInbox: z.boolean().optional(),
+        subagentTaskId: z.string().trim().min(1).optional(),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/fork'),
+    params: SessionForkSpecSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/edit-and-resend'),
+    params: SessionEditAndResendSpecSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/dispatch-turn'),
+    params: z
+      .object({
+        sessionId: SessionIdSchema,
+        userTurnId: z.string().trim().min(1),
+        userId: z.string().trim().min(1),
+        timestamp: z.string().trim().min(1),
+        inputOrigin: z.enum(['human', 'agent']).optional(),
+        // Opaque at the transport layer; the CLI normalizes it with
+        // `normalizeSessionTurnInputConfig` before offering the turn, the same
+        // guard the Loro Streams Machine RPC server applies.
+        inputConfig: z.record(z.string(), z.unknown()),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/prepare'),
+    params: SessionPreparationSpecSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/prepare-cancel'),
+    params: SessionPreparationCancelSpecSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/steer'),
+    params: z
+      .object({
+        sessionId: z.string().trim().min(1),
+        expectedTurnId: z.string().trim().min(1),
+        userTurnId: z.string().trim().min(1),
+        userId: z.string().trim().min(1),
+        timestamp: z.string().trim().min(1),
+        inputConfig: z.record(z.string(), z.unknown()),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/goal'),
+    params: z
+      .object({
+        sessionId: SessionIdSchema,
+        action: z.enum(SESSION_GOAL_ACTIONS),
+        objective: z.string().trim().min(1).optional(),
+        userId: z.string().trim().min(1),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/preview-create'),
+    params: SessionPreviewCreateRequestSchema.omit({
+      type: true,
+      machineId: true,
+      workspaceId: true,
+    }),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/preview-revoke'),
+    params: SessionPreviewRevokeRequestSchema.omit({
+      type: true,
+      machineId: true,
+      workspaceId: true,
+    }),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/preview-status'),
+    params: SessionPreviewStatusRequestSchema.omit({
+      type: true,
+      machineId: true,
+      workspaceId: true,
+    }),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/preview-endpoint-acquire'),
+    params: z
+      .object({
+        sessionId: z.string().trim().min(1),
+        requestedByUserId: z.string().trim().min(1),
+        target: PreviewTargetSchema,
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/preview-endpoint-release'),
+    params: z
+      .object({
+        sessionId: z.string().trim().min(1),
+        endpointId: z.string().trim().min(1),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/terminate'),
+    params: z
+      .object({
+        sessionId: z.string().trim().min(1),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/memory'),
+    params: MemoryProviderRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/pi-extensions'),
+    params: z
+      .object({
+        configId: AgentConfigIdSchema.optional(),
+      })
+      .strict(),
+  }).strict(),
+]);
+
+export type LocalMachineRpcRequest = z.infer<typeof LocalMachineRpcRequestSchema>;
+export type LocalMachineRpcRequestValidated = LocalMachineRpcRequest;
+
+export const LocalMachineRpcResultSchema = z.union([
+  MemoryProviderResponseSchema,
+  IosSimulatorResponseSchema,
+  McpToolListResultSchema,
+  SessionToolResultSchema,
+  SessionActiveInvocationContextResultSchema,
+  SessionActivityIndexResultSchema,
+  CodeCollabV2FileIndexSnapshotSchema,
+  CodeCollabV2OpenTextOkSchema,
+  CodeCollabV2RefreshTextResponseSchema,
+  CodeCollabV2SaveTextResponseSchema,
+  CodeCollabV2OpenCurrentDiffResponseSchema,
+  CodeCollabV2OpenAllChangesDiffResponseSchema,
+  CodeCollabV2OpenTurnDiffResponseSchema,
+  CodeCollabV2InitDirectoryOkSchema,
+  CodeCollabV2LspUnsupportedSchema,
+  CodeCollabV2ErrorSchema,
+  FilePreviewV3ResponseSchema,
+  LocalFileResolutionSchema,
+  SessionCancelResponseSchema,
+  SessionDispatchTurnResponseSchema,
+  SessionEditAndResendResponseSchema,
+  SessionForkResponseSchema,
+  SessionPrepareResponseSchema,
+  SessionPrepareCancelResponseSchema,
+  SessionPreviewEndpointAcquireResponseSchema,
+  SessionPreviewEndpointReleaseResponseSchema,
+  SessionSteerResponseSchema,
+  SessionPreviewCreateResponseSchema,
+  SessionPreviewRevokeResponseSchema,
+  SessionPreviewStatusResponseSchema,
+  SessionGoalResponseSchema,
+  SessionTerminateResponseSchema,
+  MachinePiExtensionsResponseSchema,
+]);
+export type LocalMachineRpcResult = z.infer<typeof LocalMachineRpcResultSchema>;
+
+export const LocalMachineRpcResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      result: LocalMachineRpcResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      error: z.string().trim().min(1),
+    })
+    .strict(),
+]);
+export type LocalMachineRpcResponse = z.infer<typeof LocalMachineRpcResponseSchema>;
+
+export function safeParseLocalMachineRpcRequest(
+  raw: string
+):
+  | { readonly success: true; readonly data: LocalMachineRpcRequestValidated }
+  | { readonly success: false; readonly error: z.ZodError } {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const result = LocalMachineRpcRequestSchema.safeParse(parsed);
+    if (!result.success) {
+      return { success: false, error: result.error };
+    }
+    return { success: true, data: result.data };
+  } catch (error) {
+    return {
+      success: false,
+      error:
+        error instanceof z.ZodError
+          ? error
+          : new z.ZodError([
+              {
+                code: z.ZodIssueCode.custom,
+                path: [],
+                message: 'Invalid JSON',
+              },
+            ]),
+    };
+  }
+}
+
+export { FilePreviewV3ErrorSchema } from './file-preview';

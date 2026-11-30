@@ -1,0 +1,363 @@
+{
+  "checkedAt": "2026-10-29",
+  "policy": "Search GitHub before each module or feature; verify canonical owner, maintenance, exact license and source, record reuse and local validation.",
+  "repositories": [
+    {
+      "repo": "markedjs/marked",
+      "url": "https://github.com/markedjs/marked",
+      "branch": "master",
+      "archived": false,
+      "pushedAt": "2026-10-21T04:13:53Z",
+      "stars": 37269,
+      "reportedLicense": "NOASSERTION"
+    },
+    {
+      "repo": "cure53/DOMPurify",
+      "url": "https://github.com/cure53/DOMPurify",
+      "branch": "main",
+      "archived": false,
+      "pushedAt": "2026-10-24T09:44:47Z",
+      "stars": 17483,
+      "reportedLicense": "Apache-2.0"
+    },
+    {
+      "repo": "ChatGPTNextWeb/NextChat",
+      "url": "https://github.com/ChatGPTNextWeb/NextChat",
+      "branch": "main",
+      "archived": false,
+      "pushedAt": "2026-10-20T10:19:31Z",
+      "stars": 88892,
+      "reportedLicense": "MIT"
+    },
+    {
+      "repo": "chatboxai/chatbox",
+      "url": "https://github.com/chatboxai/chatbox",
+      "branch": "main",
+      "archived": false,
+      "pushedAt": "2026-09-24T14:09:13Z",
+      "stars": 42144,
+      "reportedLicense": "GPL-3.0"
+    },
+    {
+      "module": "current permission evidence and pinned ZCode metadata",
+      "repository": "william0wang/zcode-acp",
+      "commit": "b67224c94d920fbdd8f98b768442833f1444ddfc",
+      "path": "src/interaction/adapter.ts",
+      "license": "Apache-2.0; full installed LICENSE read",
+      "decision": "Patch only checked generated 0.76.2 adapter bytes to expose canonical name, retain notices. Current-request bounded evidence replaces old approval evidence; no display parsing, generic raw copies or product auto-approval. Render current bounded descriptions and exact targets as literal text; keep outcomes only for matching request IDs. Reuse the local renderer and writer; no new UI dependency or raw-input persistence."
+    },
+    {
+      "module": "restored private Git relative worktrees",
+      "repository": "git-for-windows/git",
+      "commit": "c8dff95af823bd04181a583c03f3fbb954551c30",
+      "checkedAt": "2026-10-30",
+      "path": "Documentation/git-worktree.adoc; installed 2.55.0.windows.2 manual",
+      "license": "GPL v2; complete installed LICENSE.txt read",
+      "decision": "Use the existing external Git command --relative-paths only in newly restored private stores, and resolve administrative back-references relative to their Git directory. No copied Git source/binary or new dependency; old unsupported Git fails staging. Stage receipt v2 is not activation."
+    }
+  ],
+  "libraries": [
+    {
+      "name": "marked",
+      "version": "18.1.1",
+      "repository": "https://github.com/markedjs/marked",
+      "commit": "cdbdc0122ab83b2b97560944bf009a22cfb78b05",
+      "license": "MIT; complete upstream LICENSE retained",
+      "module": "lib/marked.esm.js",
+      "licenseFile": "LICENSE"
+    },
+    {
+      "name": "dompurify",
+      "version": "3.4.17",
+      "repository": "https://github.com/cure53/DOMPurify",
+      "commit": "a77a3e78b59f72fa4d1c83f22e121ad9cc7d3575",
+      "license": "Apache-2.0",
+      "module": "dist/purify.es.mjs",
+      "licenseFile": "LICENSE"
+    }
+  ],
+  "references": [
+    {
+      "module": "safe npm network-startup diagnostics",
+      "repository": "npm/cli",
+      "commit": "158315cd9d83768f2c7bd2e68281cc7dca2d7352",
+      "checkedAt": "2026-10-29",
+      "path": "lib/utils/error-message.js; test/lib/utils/error-message.js",
+      "license": "Artistic-2.0; complete pinned LICENSE read",
+      "decision": "Use explicit npm network-code semantics in the existing npx startup policy, with fixed public text and no raw stderr/cause, network retry or cache purge. Preserve cancellation/retained-child errors and non-npm transport failures. No upstream implementation copied, dependency or npm upgrade."
+    },
+    {
+      "module": "encrypted private-profile snapshot and separate verified staging",
+      "repository": "LodyAI/Lody",
+      "commit": "071617409b5e34706720c11a95cdafb294d99e77",
+      "checkedAt": "2026-10-29",
+      "path": "apps/cli/src/orchestration/inbox/operator-recovery.ts; packages/shared/src/node/local-cli-host-lease.ts",
+      "license": "Apache-2.0; complete pinned LICENSE read",
+      "decision": "Reuse the existing local data-scoped Host lease for consistent snapshots. Inspection/staging never acquires the live profile lease. Operator recovery preserves history and pauses work; it is not a drop-in whole-profile restore. No dependency, cloud access, copied credentials or activation."
+    },
+    {
+      "module": "authenticated archive transport",
+      "repository": "libarchive/libarchive",
+      "ref": "v3.8.1",
+      "checkedAt": "2026-10-29",
+      "path": "COPYING; tar/read.c",
+      "license": "BSD-2-Clause general license; complete COPYING read, per-file notices apply",
+      "decision": "Invoke installed Windows bsdtar 3.8.1 without redistribution or copied source. Native parsing receives only authenticated plaintext, emits stdout and never writes extraction paths. Node controls validated output names; ASCII staged names and cwd-relative arguments preserve Unicode paths. AES-256-GCM and scrypt use pinned Node 24.22.1 built-ins."
+    },
+    {
+      "module": "desktop proven-idle recycling and selected-gateway preflight",
+      "repository": "LodyAI/Lody",
+      "commit": "a66552209d19a4d56893b49b81c863e2e5a7e3bc",
+      "checkedAt": "2026-10-29",
+      "path": "apps/cli/src/agent/magpie-runtime.ts; apps/cli/src/lib/session-gc-manager.ts",
+      "license": "Apache-2.0; complete pinned LICENSE read",
+      "decision": "Reuse bounded no-redirect loopback catalog reads, private authoritative history/invocation RPCs, native activity and acquired-job shutdown. Native visibility replaces unreliable WebView hidden state. Preserve active/background work, permissions, goals, schedules and unknown histories; accepted receipts precede gateway checks. No dependency, generic GC threshold change, native-client history operation or gateway launch."
+    },
+    {
+      "module": "optional ACP directory and explicit connection feedback",
+      "repository": "agentclientprotocol/registry",
+      "commit": "3f088356e372cd6f4f8eb2115b09d8e73a4c53d0",
+      "path": "FORMAT.md; README.md; LICENSE",
+      "license": "Apache-2.0; exact license reviewed",
+      "decision": "Canonical active registry checked 2026-10-26. Reuse Lody bundled 2026-10-24 metadata (registry-generated.ts SHA256 45b77712bd094af31c0641486c827890159e03295a6ee578d93d4008c3022e4e), not a live remote launcher feed. Expose 45 optional builtin/registry entries; browse only metadata and validate exact IDs/platform before selected connection. Individual Agents retain their licenses."
+    },
+    {
+      "module": "native Agent registration, capability probing and distribution launch",
+      "repository": "LodyAI/Lody",
+      "commit": "34d403b8b4b71a2f0b490d1bedd7bac650b57c71",
+      "path": "apps/cli/src/agent/setting.ts; apps/cli/src/agent/acp-binary-manager.ts",
+      "license": "Apache-2.0; exact license reviewed",
+      "decision": "Canonical maintained upstream checked 2026-10-26. Reuse the existing local resolver, download/cache owner and ACP handshake; fix the local row handler to invoke registration plus probe. No new adapter, dependencies or bulk installation."
+    },
+    {
+      "module": "integrated desktop window controls (v0.10.3)",
+      "repository": "tauri-apps/tauri-docs",
+      "commit": "75d5c411b791ed42293845836e94c210c3788c78",
+      "path": "src/content/docs/learn/window-customization.mdx",
+      "license": "MIT; exact LICENSE reviewed",
+      "decision": "Canonical maintained source checked 2026-10-26. Reference the official custom-titlebar contract; reuse installed Tauri native window commands and a separate drag region. Keep asynchronous desktop_action and bounded resize updates. No additional dependency or copied tutorial code."
+    },
+    {
+      "module": "scoped Magpie catalogs and native DSH routes",
+      "repository": "yetone/magpie",
+      "tag": "v0.1.1297",
+      "commit": "75e769a9f9b419f805b925f147146eff179111b9",
+      "path": "internal/agent/dsh.go; internal/gui/agent_models.go; internal/gateway/only_picked_test.go",
+      "license": "MIT; exact LICENSE reviewed",
+      "decision": "Read the existing checked-out tag matching the running gateway. Retain magpie-dsh scoped /v1/models and native profile route IDs, including mixed Chat/Responses providers. The first selection is a default, never a catalog filter. Current live acceptance has 16 gateway routes plus one native model."
+    },
+    {
+      "module": "native DSH profile inheritance",
+      "repository": "deepseek-ai/deepseek-harness",
+      "commit": "22ddee3792402c3e70ec5f86a63c3e3e895a2f60",
+      "path": "packages/boot/app-boot/src/profile.ts; apps/cli/reference/README.md",
+      "license": "MIT; exact LICENSE reviewed",
+      "decision": "Reuse the installed pinned Harness 0.2.1-rc.2 native bundle/patch loader. A generated bundle references the original desktop patch in place; native home preferences keep precedence and the final ACP guard retains local session and product boundaries. No copied settings/credentials or extra UI/server bundle."
+    },
+    {
+      "module": "native Codex skills and MCP inheritance",
+      "repository": "openai/codex",
+      "commit": "970111f6cb62cc02fe36a82ea7d71b37a2889c97",
+      "path": "codex-rs/app-server/README.md; codex-rs/config/src/config_toml.rs",
+      "license": "Apache-2.0; exact LICENSE reviewed",
+      "decision": "Reuse pinned Codex 0.160.1 and its config/skills/MCP loaders. Desktop unmanaged Magpie connections keep the native CODEX_HOME and add only routing/catalog overrides; managed identities still resolve through their own profile owner. Real native app-server canaries prove native/project skills, native plus inline MCP, and disabled-MCP preservation without prompts. The native sqlite_home startup setting retains the gateway thread/history store while CODEX_HOME supplies native configuration; a local Responses fixture proves old thread IDs and user history resume after the home change."
+    },
+    {
+      "module": "standalone MCP process and Windows event-thread isolation",
+      "repository": "modelcontextprotocol/typescript-sdk",
+      "commit": "951fe5603a7ec0b2dcb6a0b95d92cd86f93ad9e5",
+      "path": "examples/repl/server.ts",
+      "decision": "Canonical repository active on 2026-10-25; exact LICENSE reviewed, including MIT-to-Apache transition. Reference only: no example copied or dependency upgraded. Reuse the existing Lody authenticated server through a dedicated flat entry with its SQLite guard, unchanged owner and all 36 tools."
+    },
+    {
+      "module": "Windows standard window frame and matching WebView environment options",
+      "repository": "tauri-apps/tauri",
+      "commit": "0ed2998421652800a1e74b067eadf605f46e4124",
+      "path": "crates/tauri/src/webview/webview_window.rs",
+      "decision": "Reuse installed Tauri APIs and Windows decorations, remove custom renderer chrome, and dispatch blocking desktop work outside the event thread. The existing FocusState fix is present; upstream issue reports are not treated as the user's crash diagnosis. No new toolkit or copied implementation."
+    },
+    {
+      "module": "startup isolation and conversation rendering",
+      "repository": "ChatGPTNextWeb/NextChat",
+      "commit": "1d3dc331512929a4b1d3e82354e72acce33b5c7a",
+      "path": "app/components/markdown.tsx",
+      "decision": "Reviewed MIT source and active canonical repository on 2026-10-26. Use its content-memoization principle with the existing vanilla DOM; no React, highlighting or new dependency is imported."
+    },
+    {
+      "module": "optional reminder window lifecycle",
+      "repository": "tauri-apps/tauri",
+      "commit": "0ed2998421652800a1e74b067eadf605f46e4124",
+      "path": "examples/multiwindow/main.rs",
+      "decision": "Reviewed maintained canonical source and exact MIT license. Reuse installed Tauri's window builder on one coalescing native worker to avoid the documented Windows synchronous-callback deadlock, creating the reminder only on demand; no upstream sample or new dependency is copied."
+    },
+    {
+      "module": "clipboard and file selection",
+      "repository": "ChatGPTNextWeb/NextChat",
+      "commit": "1d3dc331512929a4b1d3e82354e72acce33b5c7a",
+      "path": "app/utils.ts",
+      "decision": "Adapt clipboard fallback with focus restoration and checked success; use standard File API for selected text; retain MIT notice."
+    },
+    {
+      "module": "attachment interaction comparison",
+      "repository": "chatboxai/chatbox",
+      "decision": "Behavior comparison only; GPL-3.0 implementation not copied."
+    },
+    {
+      "module": "external links",
+      "repository": "tauri-apps/plugins-workspace",
+      "path": "plugins/opener/src",
+      "decision": "Reference explicit opener boundary; this round copies validated HTTP(S) addresses and does not add native program launching."
+    },
+    {
+      "module": "reply polling and real Agent workflow acceptance",
+      "repository": "LodyAI/Lody",
+      "commit": "43c5998c278211645deff5fa1131a2db04852ea4",
+      "path": "apps/cli/src/session/session-manager.ts",
+      "license": "Apache-2.0; exact LICENSE reviewed",
+      "decision": "Reuse existing installed Lody history, dispatch, native profile and cancellation owners. Begin renderer reads immediately after acceptance, independently of sidebar metadata; no extra runner, dependency or copied upstream code."
+    },
+    {
+      "module": "prompt update and cancellation boundary",
+      "repository": "agentclientprotocol/typescript-sdk",
+      "commit": "c7e07388feed7a530f8211d0dae4951cb6d26d09",
+      "path": "src/acp.ts",
+      "license": "Apache-2.0; exact LICENSE reviewed",
+      "decision": "Reference the official separate update, prompt completion and cancellation contracts. Preserve the installed wire version and local adapters; do not upgrade the SDK for a renderer scheduling fix."
+    },
+    {
+      "module": "first-use engine and independent Agent histories",
+      "repository": "LodyAI/Lody",
+      "commit": "40e108f1af147486d593ea6ba5def9996bfbdefe",
+      "license": "Apache-2.0; exact license read",
+      "decision": "Reuse native resume and bounded history replay; isolate the four supported native conversation stores while linking only selected configuration/authentication."
+    },
+    {
+      "module": "cold history entry and retired list responses",
+      "repository": "LodyAI/Lody",
+      "commit": "9cb64b0204936568265acbf74d71bde6e005262c",
+      "license": "Apache-2.0; exact license read",
+      "decision": "Reuse the existing first-use promise and renderer generation checks. Keep saved reminders local and offline; no copied upstream implementation or new dependency."
+    },
+    {
+      "module": "data-scoped Windows IPC and isolated native verification",
+      "repository": "LodyAI/Lody",
+      "commit": "41b1f12dd1b712ee62af66a81ee75894bdc68613",
+      "license": "Apache-2.0; exact LICENSE reviewed",
+      "decision": "Extend existing local IPC/profile owners with an optional validated embedding identity; isolate native acceptance before Tauri plugins initialize. No new dependency, live-account test, native-history cleanup or migration."
+    },
+    {
+      "module": "visible conversation scheduling and stable history interaction",
+      "repository": "LodyAI/Lody",
+      "commit": "8529d3cfaf84e238bbd015e98fdfd6a85e3e712e",
+      "path": "apps/electron/src/renderer/src/devbar/index.tsx",
+      "license": "Apache-2.0; exact LICENSE read",
+      "decision": "Reference visibility-aware non-overlapping polling; reuse existing renderer and owners without a new dependency or copied upstream code."
+    },
+    {
+      "module": "relay results, queued edits and plan reuse",
+      "repository": "LodyAI/Lody",
+      "commit": "e398c9ac7fe408a1a513cb4c00f141e171481087",
+      "path": "apps/cli/src/mcp/session-history-handler.ts; apps/cli/src/mcp/lody-mcp-server.ts",
+      "license": "Apache-2.0; exact LICENSE read",
+      "decision": "Reference owned visible-history projection and bounded output. Reuse the shipped private author, Markdown and clipboard modules; edit only queued inputs against expected assignments, and reuse plans under fresh identities. No extra model summary, transcript store, new framework or dependency."
+    },
+    {
+      "module": "desktop multi-Agent relay and shared context",
+      "repository": "LodyAI/Lody",
+      "commit": "574cfb00a410218f67a4fea84797a458deef7247",
+      "path": "apps/cli/src/mcp/daemon-session-tools.ts; apps/cli/src/orchestration/inbox/service.ts",
+      "license": "Apache-2.0; exact LICENSE read",
+      "decision": "Reuse the shipped Agent Studio author's idempotent dispatch, scoped IPC, shared conversation and history replay. Add a desktop-owned sequential relay with durable step identities; no upstream framework, new dependency or native-history migration. The embedded author and daemon must receive the same data-derived runtime identity."
+    },
+    {
+      "module": "IME ownership of composer and command keys",
+      "repository": "microsoft/vscode",
+      "commit": "e770ec5e021527c3dcf124c875d168f5531e34d8",
+      "path": "src/vs/base/browser/keyboardEvent.ts",
+      "license": "MIT; exact LICENSE.txt read",
+      "decision": "Reference composition ownership and legacy 229 handling, implement the small native event guard in the two existing handlers. No VS Code code or dependency imported."
+    },
+    {
+      "module": "desktop registered-project review and isolated parallel worktrees",
+      "repository": "LodyAI/Lody",
+      "commit": "9fec3a2158c49734d98a2cea777d6ad8c1dd04f3",
+      "path": "apps/cli/src/session/worktree/worktree-manager.ts; apps/cli/src/session/session-execution-service.ts; packages/shared/src/code-collab.ts",
+      "license": "Apache-2.0; exact LICENSE read",
+      "decision": "Reuse Lody per-session execution, private author, stable dispatch and history. Permit only owned session/project pairs to bypass the desktop guard. Invoke installed native Git for detached worktrees, private-index trees, binary patches and third-worktree review, without automatic commits/pushes/copy-back/cleanup. No new dependency or copied upstream implementation."
+    },
+    {
+      "module": "candidate conflict checklist, exact-tree acceptance and continued reviewer inputs",
+      "repository": "LodyAI/Lody",
+      "commit": "26b7fc86f6a891bd075c6e2a672b80df5bb4eee7",
+      "path": "packages/shared/src/code-collab.ts; apps/cli/src/session/worktree/worktree-manager.ts",
+      "license": "Apache-2.0; complete pinned LICENSE read",
+      "decision": "Reuse expected-content/identity matching and bounded diff principles through the existing desktop snapshots, private author and UI. No upstream code or dependency copied. Keep original files/index/HEAD, native histories and ordinary-chat guards; fence revisions by prior input and generation."
+    },
+    {
+      "module": "failed branch recovery",
+      "repository": "LodyAI/Lody",
+      "commit": "a609786928aec65d166f47f5f60316f2972a617c",
+      "path": "apps/cli/src/orchestration/inbox/service.ts; apps/cli/src/mcp/session-history-handler.ts",
+      "license": "Apache-2.0; full pinned LICENSE read",
+      "decision": "Reuse private author/idle release and stable receipt principles. Retry one confirmed failed branch with a fresh input, preserved worktree/history, visible sibling context and all-input fencing. No dependency or copied upstream code."
+    },
+    {
+      "module": "shared notes and frozen desktop input snapshots",
+      "repository": "LodyAI/Lody",
+      "commit": "a609786928aec65d166f47f5f60316f2972a617c",
+      "path": "packages/shared/src/code-collab.ts",
+      "license": "Apache-2.0; full pinned LICENSE read",
+      "decision": "Reuse expected-digest/mismatch principles with standard SHA-256, existing author and atomic writer. Notes change future inputs only; recorded desktop payloads are immutable on retry and scoped by task/input identity. No dependency or upstream code copied."
+    },
+    {
+      "module": "accepted local collaboration delivery",
+      "repository": "LodyAI/Lody",
+      "commit": "954264e90bf01eeda2dcb1d06e729015844e8bcc",
+      "path": "apps/cli/src/commands/review.ts; packages/shared/src/code-collab.ts",
+      "license": "Apache-2.0; full pinned LICENSE read",
+      "decision": "Reference self-contained snapshots outside the reviewed repository and digest mismatch rejection. Reuse the existing desktop author, private Git owner, exact-tree acceptance and Node filesystem/crypto. No copied upstream implementation, dependency, original-project application or cloud publication."
+    },
+    {
+      "module": "read-only local delivery history",
+      "repository": "LodyAI/Lody",
+      "commit": "954264e90bf01eeda2dcb1d06e729015844e8bcc",
+      "path": "apps/cli/src/commands/review.ts; packages/shared/src/code-collab.ts",
+      "license": "Apache-2.0; complete LICENSE read at this unchanged pin in v0.18.0",
+      "decision": "Reference validated self-contained snapshot reads and digest contracts. Reuse existing version-1 delivery files, task/source identities, path validation and native dialog. No database, dependency, progress-poll scanning, Git/model call, artifact rewrite or native-history migration."
+    },
+    {
+      "module": "project context and bounded review repair",
+      "repository": "LodyAI/Lody",
+      "commit": "b6882f13f12ec0144ccb6d1a1d0707af3a6ed663",
+      "path": "apps/cli/src/mcp/daemon-session-tools.ts; apps/cli/src/session/session-execution-service.ts",
+      "license": "Apache-2.0; complete pinned LICENSE read",
+      "decision": "Reuse existing author, explicit source/session boundaries, frozen inputs and revision path. Add bounded structured project references and opted-in reviewer repair in the private worktree; no upstream implementation, dependency, copied native history, automatic acceptance or original-project writes."
+    },
+    {
+      "module": "ordinary chat references and explicit task DAG",
+      "repository": "LodyAI/Lody",
+      "commit": "31e3e81f42ae0f8d5239a4ec5fbf1679d29c1470",
+      "path": "apps/cli/src/orchestration/inbox/service.ts; packages/shared/src/local-machine-rpc.ts",
+      "license": "Apache-2.0; complete pinned LICENSE byte-identical to previously read license",
+      "decision": "Reuse stable authoritative inputs, active-invocation fencing, existing project owner, native Git deltas and atomic state. No DAG implementation found in scoped upstream search; bounded explicit topological traversal adds no dependency or automatic planning."
+    },
+    {
+      "module": "desktop shutdown persistence and explicit graph node recovery",
+      "repository": "LodyAI/Lody",
+      "commit": "a6e889b720965f6a992069e5375df350baeb6100",
+      "checkedAt": "2026-10-29",
+      "path": "apps/cli/src/commands/start-shutdown.ts; apps/cli/src/mcp/lody-mcp-http-server.ts; apps/cli/src/mcp/lody-mcp-http-host.ts; apps/cli/src/lib/lody-fleet.ts",
+      "license": "Apache-2.0; complete pinned LICENSE read",
+      "decision": "Reuse the documented private MCP stdin EOF, retained process exit and existing writer owner. Drain workspace persistence before closing the process writer. Graph recovery reuses the private Git owner, digest receipts and temporary indexes; Git v2.51.0 git-apply documentation confirms index-only --cached and --3way semantics. Preserve dirty or unknown edits, incomplete patches, accepted input identities and paused state; no original project or native history operation, new dependency or automatic replay."
+    },
+    {
+      "module": "desktop final integration recovery and idle release follow-up",
+      "repository": "LodyAI/Lody",
+      "commit": "0abb852d775857f2cd1befd14a72cc348241d3b5",
+      "checkedAt": "2026-10-29",
+      "path": "apps/cli/src/commands/review.ts; apps/cli/src/lib/session-gc-manager.ts",
+      "license": "Apache-2.0; complete pinned LICENSE read",
+      "decision": "Reuse owned Git temporary indexes, frozen source proofs, private queued inputs and native-work checks. No recovery framework or dependency added. Keep unknown edits, corrupt source patches and original project data unchanged; restart remains paused. Reminder hydration follows the existing ready-transition convention so idle-proof rendering creates no competing request. Metadata minimum-reader diagnosis is not a migration or safe rollback implementation."
+    }
+  ]
+}

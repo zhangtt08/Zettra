@@ -1,0 +1,479 @@
+import { describe, expect, it } from 'vitest';
+import {
+  SessionStatusFactory,
+  getPendingUserTurnActivationId,
+  hasPendingUserTurnActivation,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
+import {
+  findNextDispatchableUserTurn,
+  resolveSessionDispatchAction,
+  shouldWatchSession,
+} from './session-dispatch-logic';
+import { SessionExecutionService } from './session-execution-service';
+import { LoroDoc } from 'loro-crdt';
+import { createHistoryWriter } from '@lody/shared';
+import { createLoroSessionData } from '@lody/shared/session-data';
+import { readDispatchHistory, readDispatchSelection } from './session-dispatch-history';
+import { isActivationAwaitingHistory } from './session-dispatch-logic';
+
+describe('shouldWatchSession', () => {
+  const baseMeta = {
+    id: 'session-idle' as SessionId,
+    machineId: 'machine-1',
+    createdAt: '2026-08-03T00:00:00.000Z',
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    status: SessionStatusFactory.idle(),
+  } satisfies SessionMeta;
+
+  const decide = (
+    meta: SessionMeta,
+    overrides: Partial<{
+      hasUnprocessedCancelRequest: boolean;
+      hasRpcTurnOffer: boolean;
+      hasAccessRetry: boolean;
+    }> = {}
+  ) =>
+    shouldWatchSession({
+      meta,
+      hasUnprocessedCancelRequest: false,
+      hasRpcTurnOffer: false,
+      hasAccessRetry: false,
+      ...overrides,
+    });
+
+  it('keeps idle metadata-only sessions closed regardless of handled-marker history', () => {
+    expect(decide(baseMeta)).toBe(false);
+    expect(decide({ ...baseMeta, lastHandledUserMsgId: 'turn-old' })).toBe(false);
+  });
+
+  it('opens rooms for every durable dispatch activation signal', () => {
+    expect(decide({ ...baseMeta, latestUserMsgId: 'turn-pending' })).toBe(true);
+    expect(decide({ ...baseMeta, processingUserMsgId: 'turn-processing' })).toBe(true);
+    expect(decide({ ...baseMeta, messageQueueUpdatedAt: 2, messageQueueCheckedAt: 1 })).toBe(true);
+    expect(decide({ ...baseMeta, status: SessionStatusFactory.running() })).toBe(true);
+  });
+
+  it('keeps a session open while a queue promotion receipt is incomplete', () => {
+    expect(
+      decide({
+        ...baseMeta,
+        queuePromotionLedger: {
+          'queue:turn-1': {
+            queueCid: 'cid-1',
+            userTurnId: 'turn-1',
+            state: 'activation_published',
+            updatedAt: 1,
+          },
+        },
+      })
+    ).toBe(true);
+    expect(
+      decide({
+        ...baseMeta,
+        queuePromotionLedger: {
+          'queue:turn-1': {
+            queueCid: 'cid-1',
+            userTurnId: 'turn-1',
+            state: 'queue_consumed',
+            updatedAt: 1,
+          },
+        },
+      })
+    ).toBe(false);
+  });
+
+  it('suppresses only the exact activation whose history payload was missing', () => {
+    const missingMeta = {
+      ...baseMeta,
+      latestUserMsgId: 'turn-missing',
+      processingUserMsgId: 'turn-missing',
+      lastMissingHistoryUserMsgId: 'turn-missing',
+    };
+    expect(hasPendingUserTurnActivation(missingMeta)).toBe(false);
+    expect(getPendingUserTurnActivationId(missingMeta)).toBeUndefined();
+    expect(decide(missingMeta)).toBe(false);
+    expect(
+      decide({
+        ...missingMeta,
+        latestUserMsgId: 'turn-new',
+      })
+    ).toBe(true);
+    expect(
+      getPendingUserTurnActivationId({
+        ...missingMeta,
+        latestUserMsgId: 'turn-new',
+      })
+    ).toBe('turn-new');
+  });
+
+  it('suppresses a settled activation and keeps the pointers intact', () => {
+    // `settleTerminalActivation` deliberately leaves both producer pointers in
+    // place, so every consumer must go through this predicate rather than
+    // comparing them directly.
+    const settledMeta = {
+      ...baseMeta,
+      latestUserMsgId: 'turn-a',
+      lastHandledUserMsgId: 'turn-b',
+      settledActivationUserMsgId: 'turn-a',
+    };
+    expect(settledMeta.latestUserMsgId).not.toBe(settledMeta.lastHandledUserMsgId);
+    expect(hasPendingUserTurnActivation(settledMeta)).toBe(false);
+    expect(decide(settledMeta)).toBe(false);
+    // A newer publication is unaffected by the retired id.
+    expect(getPendingUserTurnActivationId({ ...settledMeta, latestUserMsgId: 'turn-c' })).toBe(
+      'turn-c'
+    );
+    // And a settled processing slot does not mask a live latest pointer.
+    expect(
+      getPendingUserTurnActivationId({
+        ...baseMeta,
+        processingUserMsgId: 'turn-a',
+        latestUserMsgId: 'turn-c',
+        lastHandledUserMsgId: 'turn-a',
+        settledActivationUserMsgId: 'turn-a',
+      })
+    ).toBe('turn-c');
+  });
+
+  it('opens rooms for process-local RPC, access-retry, and cancel signals', () => {
+    expect(decide(baseMeta, { hasRpcTurnOffer: true })).toBe(true);
+    expect(decide(baseMeta, { hasAccessRetry: true })).toBe(true);
+    expect(decide(baseMeta, { hasUnprocessedCancelRequest: true })).toBe(true);
+  });
+});
+
+describe('resolveSessionDispatchAction rewrite barrier', () => {
+  it('blocks stale-status repair and pending dispatch while history is being replaced', () => {
+    const machineId = 'machine-1' as MachineId;
+    const meta = {
+      id: 'session-1',
+      machineId,
+      createdAt: '2026-08-03T00:00:00.000Z',
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      status: SessionStatusFactory.running(),
+      latestUserMsgId: 'replacement-user',
+    } as SessionMeta;
+
+    expect(
+      resolveSessionDispatchAction(
+        {
+          meta,
+          history: [
+            {
+              id: 'replacement-user',
+              timestamp: '2026-08-03T00:00:01.000Z',
+              role: 'user',
+              items: [{ type: 'text', text: 'replacement' }],
+              fileDiff: [],
+              status: 'pending',
+            },
+          ],
+          hasActiveTurn: false,
+          hasBlockingPendingCreate: false,
+          hasReusableSession: true,
+          hasRewriteBarrier: true,
+        },
+        machineId
+      )
+    ).toEqual({ type: 'noop', reason: 'rewrite-barrier' });
+  });
+});
+
+describe('findNextDispatchableUserTurn steer intent', () => {
+  const machineId = 'machine-1' as MachineId;
+  const guide = {
+    id: 'guide-user',
+    timestamp: '2026-08-03T00:00:01.000Z',
+    role: 'user' as const,
+    items: [{ type: 'text' as const, text: 'do it differently' }],
+    fileDiff: [],
+    status: 'pending_apply' as const,
+  };
+  const baseMeta = {
+    id: 'session-1',
+    machineId,
+    createdAt: '2026-08-03T00:00:00.000Z',
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    status: SessionStatusFactory.idle(),
+    lastHandledUserMsgId: 'earlier-user',
+  } as SessionMeta;
+
+  it('leaves an ordinary guide alone: it belongs to the steer path, not dispatch', () => {
+    expect(findNextDispatchableUserTurn([guide], baseMeta)).toBeNull();
+  });
+
+  it('dispatches a guide the dispatch pointer was re-aimed at after the agent refused it', () => {
+    expect(
+      findNextDispatchableUserTurn([guide], { ...baseMeta, latestUserMsgId: 'guide-user' })
+    ).toEqual(guide);
+  });
+
+  it('does not re-dispatch a re-aimed guide that already ran', () => {
+    expect(
+      findNextDispatchableUserTurn([guide], {
+        ...baseMeta,
+        latestUserMsgId: 'guide-user',
+        lastHandledUserMsgId: 'guide-user',
+      })
+    ).toBeNull();
+  });
+});
+
+describe('findNextDispatchableUserTurn missing-history acknowledgement', () => {
+  const baseMeta = {
+    id: 'session-1',
+    machineId: 'machine-1',
+    createdAt: '2026-08-03T00:00:00.000Z',
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    status: SessionStatusFactory.idle(),
+  } as SessionMeta;
+
+  const lateTurn = {
+    id: 'turn-missing',
+    timestamp: '2026-08-03T00:00:01.000Z',
+    role: 'user' as const,
+    items: [{ type: 'text' as const, text: 'late payload' }],
+    fileDiff: [],
+    status: 'pending' as const,
+  };
+
+  it('does not resurrect a turn whose payload arrived after recovery timed out', () => {
+    const meta = {
+      ...baseMeta,
+      latestUserMsgId: lateTurn.id,
+      lastMissingHistoryUserMsgId: lateTurn.id,
+    } as SessionMeta;
+
+    expect(findNextDispatchableUserTurn([lateTurn], meta)).toBeNull();
+  });
+
+  it('keeps the marker-matched turn excluded while a different turn dispatches normally', () => {
+    const newerTurn = {
+      ...lateTurn,
+      id: 'turn-new',
+      timestamp: '2026-08-03T00:02:00.000Z',
+    };
+    const meta = {
+      ...baseMeta,
+      latestUserMsgId: newerTurn.id,
+      lastMissingHistoryUserMsgId: lateTurn.id,
+    } as SessionMeta;
+
+    // The negative acknowledgement names turn-missing exactly: it stays
+    // excluded, and the unrelated newer turn is unaffected.
+    expect(findNextDispatchableUserTurn([lateTurn, newerTurn], meta)).toEqual(newerTurn);
+    expect(getPendingUserTurnActivationId(meta)).toBe(newerTurn.id);
+  });
+
+  it('dispatches the exact turn once an explicit redelivery re-aims the pointer and clears the marker', () => {
+    // The deliver-now producer write: latestUserMsgId re-aimed at the old
+    // entry, marker cleared, and lastHandledUserMsgId already advanced past a
+    // different turn the user resent in between.
+    const redeliveredMeta = {
+      ...baseMeta,
+      latestUserMsgId: lateTurn.id,
+      lastHandledUserMsgId: 'turn-resent',
+    } as SessionMeta;
+
+    expect(findNextDispatchableUserTurn([lateTurn], redeliveredMeta)).toEqual(lateTurn);
+    expect(getPendingUserTurnActivationId(redeliveredMeta)).toBe(lateTurn.id);
+  });
+
+  it('does not dispatch the redelivered turn a second time once it is handled', () => {
+    const handledMeta = {
+      ...baseMeta,
+      latestUserMsgId: lateTurn.id,
+      lastHandledUserMsgId: lateTurn.id,
+    } as SessionMeta;
+
+    expect(
+      findNextDispatchableUserTurn([{ ...lateTurn, status: 'handled' as const }], handledMeta)
+    ).toBeNull();
+    expect(getPendingUserTurnActivationId(handledMeta)).toBeUndefined();
+  });
+});
+
+describe('SessionExecutionService history mutation ownership', () => {
+  it('makes queue promotion and edit-and-resend mutually exclusive', () => {
+    const service = new SessionExecutionService({
+      logger: { debug: () => undefined } as never,
+      sessionManager: {
+        getPendingSession: () => undefined,
+        getSession: () => undefined,
+      },
+    } as never);
+    const sessionId = 'session-1' as SessionId;
+
+    const releaseQueue = service.tryAcquireSessionRewriteConflictLease(sessionId);
+    expect(releaseQueue).toBeTypeOf('function');
+    expect(service.tryAcquireSessionRewriteBarrier(sessionId)).toBeNull();
+
+    releaseQueue?.();
+    const releaseRewrite = service.tryAcquireSessionRewriteBarrier(sessionId);
+    expect(releaseRewrite).toBeTypeOf('function');
+    expect(service.tryAcquireSessionRewriteConflictLease(sessionId)).toBeNull();
+
+    releaseRewrite?.();
+    const releaseNextQueue = service.tryAcquireSessionRewriteConflictLease(sessionId);
+    expect(releaseNextQueue).toBeTypeOf('function');
+    releaseNextQueue?.();
+  });
+});
+
+describe('scalar dispatch observations', () => {
+  it('captures the selected Loro body before another writer can run after the read yields', async () => {
+    const doc = new LoroDoc();
+    const list = doc.getList('history');
+    list.insert(0, {
+      id: 'coherent-input',
+      role: 'user',
+      status: 'pending',
+      timestamp: 'synthetic',
+      items: [{ type: 'text', text: 'before' }],
+    });
+    doc.commit();
+    const data = createLoroSessionData({
+      doc,
+      sessionId: 'coherent-session' as SessionId,
+      writer: createHistoryWriter(doc),
+    });
+    const selected = readDispatchSelection(data.history, [], (entries) => entries[0]?.id);
+    list.delete(0, 1);
+    list.insert(0, {
+      id: 'coherent-input',
+      role: 'user',
+      status: 'pending',
+      timestamp: 'synthetic',
+      items: [{ type: 'text', text: 'after' }],
+    });
+    doc.commit();
+    expect((await selected).turn).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ type: 'text', text: 'before' }] },
+    });
+    expect(await data.history.readTurn('coherent-input')).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ type: 'text', text: 'after' }] },
+    });
+    expect(() =>
+      readDispatchSelection(
+        { ...data.history, readDirectory: async (...args) => data.history.readDirectory(...args) },
+        [],
+        () => undefined
+      )
+    ).toThrow('owning history backend');
+    data.dispose();
+  });
+
+  it('matches full-history decisions for legacy, prepared, steer and duplicate inputs using real Loro directories', async () => {
+    const statuses = [
+      undefined,
+      'prepared',
+      'pending',
+      'seen',
+      'processing',
+      'pending_apply',
+      'delivery_unknown',
+      'handled',
+      'failed',
+      'canceled',
+    ] as const;
+    const base = {
+      id: 'scalar-dispatch' as SessionId,
+      machineId: 'machine-1',
+      userId: 'user-1',
+      createdAt: '2026-10-22T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'codex',
+      status: SessionStatusFactory.idle(),
+    } satisfies SessionMeta;
+    const metas: SessionMeta[] = [
+      base,
+      { ...base, latestUserMsgId: 'target' },
+      { ...base, processingUserMsgId: 'target' },
+      { ...base, latestUserMsgId: 'target', lastHandledUserMsgId: 'target' },
+      { ...base, latestUserMsgId: 'target', lastMissingHistoryUserMsgId: 'target' },
+      { ...base, steerTurnStatuses: { target: 'pending' } },
+    ];
+    for (const status of statuses)
+      for (const steer of [false, true]) {
+        const doc = new LoroDoc();
+        const list = doc.getList('history');
+        const user = {
+          role: 'user' as const,
+          timestamp: 'synthetic',
+          items: [{ type: 'text', text: 'body' }],
+        };
+        list.insert(0, {
+          ...user,
+          id: 'settled-prefix',
+          status: 'handled',
+          items: [{ type: 'text', text: 'unrelated'.repeat(8192) }],
+        });
+        list.insert(1, { ...user, id: 'target', status: 'handled', read: true });
+        list.insert(2, {
+          ...user,
+          id: 'target',
+          read: false,
+          ...(status === undefined ? {} : { status }),
+          ...(steer ? { inputConfig: { _lodyDeliveryKind: 'steer' } } : {}),
+        });
+        list.insert(3, { ...user, id: 'fallback', status: 'seen' });
+        list.insert(4, {
+          id: 'completed',
+          role: 'assistant',
+          timestamp: 'synthetic',
+          userTurnId: 'target',
+          endedAt: 42,
+          items: [],
+        });
+        doc.commit();
+        const data = createLoroSessionData({
+          doc,
+          sessionId: base.id,
+          writer: createHistoryWriter(doc),
+        });
+        const full = await data.history.readAll();
+        const forbidden = () => {
+          throw new Error('Dispatch must not read bodies');
+        };
+        const reader = {
+          ...data.history,
+          readAll: forbidden,
+          readAt: forbidden,
+          readTurn: forbidden,
+          readRange: forbidden,
+        };
+        for (const meta of metas) {
+          const ids = [
+            meta.latestUserMsgId,
+            meta.processingUserMsgId,
+            ...Object.keys(meta.steerTurnStatuses ?? {}),
+          ].filter((id): id is string => typeof id === 'string');
+          const scalar = await readDispatchHistory(reader, ids);
+          expect(findNextDispatchableUserTurn(scalar, meta)?.id).toBe(
+            findNextDispatchableUserTurn(full, meta)?.id
+          );
+          for (const id of ids)
+            expect(isActivationAwaitingHistory(scalar, id)).toBe(
+              isActivationAwaitingHistory(full, id)
+            );
+          expect(scalar.every((entry) => !('items' in entry) && !('plan' in entry))).toBe(true);
+          if (ids.includes('target') || scalar.some((entry) => entry.id === 'target'))
+            expect(scalar.filter((entry) => entry.id === 'target')).toHaveLength(2);
+        }
+        data.dispose();
+      }
+  });
+});

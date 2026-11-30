@@ -1,0 +1,15 @@
+{
+  "name": "agent-studio-local-runtime",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "overrides": {
+    "zod": "4.6.7"
+  },
+  "dependencies": {
+    "node-win-x64": "24.22.1",
+    "tinypool": "2.1.2",
+    "zcode-acp-server": "0.76.2"
+  }
+}

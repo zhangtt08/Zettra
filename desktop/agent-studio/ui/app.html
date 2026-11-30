@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f6f7f4" />
+    <title>Zettra</title>
+    <script>
+      // 首帧主题：在样式表加载前应用已保存的外观，避免暗色用户看到亮色闪屏。
+      try {
+        var saved = localStorage.getItem("agent-studio-theme");
+        var pref = saved === "light" || saved === "dark" || saved === "system" ? saved : "light";
+        document.documentElement.dataset.themePreference = pref;
+        if (pref === "dark" || (pref === "system" && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.dataset.theme = "dark";
+      } catch (error) { /* 存储不可用时按亮色启动。 */ }
+    </script>
+    <link rel="stylesheet" href="./studio.css" />
+    <link rel="stylesheet" href="./app.css" />
+    <script src="./diagnostics.js"></script>
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <div class="studio">
+      <aside class="sidebar" aria-label="主导航">
+        <div class="brand-row">
+          <a href="#" class="brand" aria-label="Zettra 首页"><span class="brand-mark" aria-hidden="true"><img src="./zettra-mark.png" alt="" /></span><span class="brand-name">zettra</span></a>
+          <button class="icon-button" id="sidebar-toggle" aria-label="收起侧栏" aria-controls="sidebar-history" aria-expanded="true" data-icon="panel"></button>
+        </div>
+        <button class="new-chat-button" type="button" id="new-chat" data-icon="compose" aria-label="新对话" title="新对话（Ctrl+N）"><span>新对话</span><kbd>Ctrl+N</kbd></button>
+        <nav class="navigation" aria-label="主导航">
+          <button class="nav-item" data-action="collaboration" data-icon="users" aria-label="协作任务" title="多 Agent 协作"><span>协作任务</span></button>
+        </nav>
+        <section class="sidebar-history" id="sidebar-history" aria-label="最近对话">
+          <div class="workspace-heading">
+            <span class="workspace-title">最近对话</span>
+            <span class="workspace-tools">
+              <label class="search-box"><span data-icon="search"></span><input id="recent-search" placeholder="搜索对话" aria-label="搜索历史对话" /></label>
+              <button class="icon-button" id="refresh-sessions" aria-label="刷新会话列表" data-icon="refresh"></button>
+              <span id="recent-count" class="sr-only"></span>
+            </span>
+          </div>
+          <div id="recent-list" class="recent-list"></div>
+        </section>
+        <div class="sidebar-bottom">
+          <button class="sidebar-link" id="runtime-open" data-icon="settings" aria-label="设置"><span>设置</span></button>
+          <div class="recent-footer" aria-live="polite"></div>
+        </div>
+      </aside>
+      <main class="main-pane">
+        <header class="workbench-bar" aria-label="当前工作区">
+          <div class="picker-select workbench-project">
+            <button class="picker picker-trigger" type="button" aria-expanded="false" title="选择任务工作区"><span data-icon="folder"></span><span class="picker-value">默认工作区</span><span class="picker-chevron" data-icon="chevron"></span></button>
+            <select id="project-picker" aria-label="任务工作区" hidden><option value="">默认工作区</option></select>
+          </div>
+        </header>
+        <div id="breadcrumb" class="sr-only">工作空间 / 新对话</div>
+        <section id="home-view" class="home-view">
+          <div class="welcome">
+            <div class="hero-lockup"><img class="hero-logo" src="./zettra-mark.png" alt="" /><h1>开始一项任务</h1></div>
+            <p class="home-hint sr-only" id="home-hint" aria-live="polite"></p>
+          </div>
+        </section>
+        <section id="conversation-view" class="conversation-view" hidden>
+          <div class="conversation-heading">
+            <div class="conversation-titleline">
+              <h1 id="conversation-title"></h1>
+              <span class="conversation-mode" id="conversation-mode" hidden></span>
+              <div class="conversation-actions">
+                <span class="session-state" id="session-state" role="status" hidden></span>
+                <button type="button" id="handoff-open" class="text-button" hidden>交接</button>
+                <button type="button" id="conversation-search-toggle" class="conversation-iconbtn" aria-controls="conversation-search-box" aria-expanded="false" aria-label="搜索本对话内容" data-icon="search" hidden></button>
+              </div>
+            </div>
+            <div class="conversation-search" id="conversation-search-box" role="search" aria-label="搜索当前对话" hidden>
+              <span data-icon="search" aria-hidden="true"></span>
+              <input id="conversation-search" placeholder="搜索已加载的消息" aria-label="搜索已加载的消息" />
+              <span id="conversation-search-status" role="status"></span>
+              <button type="button" id="conversation-search-next" class="text-button" disabled>下一个</button>
+            </div>
+          </div>
+          <div id="goal-banner" class="goal-banner" hidden></div><div id="messages" class="messages" aria-live="polite"></div>
+        </section>
+        <div id="composer-area" class="composer-area">
+          <div id="selection-status" class="selection-status" role="status" hidden></div>
+          <div id="composer-mode-row" class="composer-mode-row" hidden>
+            <div class="composer-modes" role="group" aria-label="任务模式">
+              <button type="button" class="mode-chip" id="mode-normal" aria-pressed="true">对话</button>
+              <button type="button" class="mode-chip" id="multiagent-toggle" aria-controls="multiagent-panel" aria-pressed="false">接力</button>
+            </div>
+            <div class="composer-tools" role="group" aria-label="任务操作">
+              <button type="button" class="mode-chip" id="parallel-compose" data-icon="layers" aria-haspopup="dialog">并行任务</button>
+              <button type="button" class="mode-chip task-context-open" id="task-context-open" data-icon="document" aria-haspopup="dialog">任务约定</button>
+            </div>
+          </div>
+          <details id="multiagent-panel" class="multiagent-panel" hidden>
+            <summary class="multiagent-summary">
+              <span id="multiagent-execution-label">顺序接力</span>
+              <span id="multiagent-selection-label">自动选人</span>
+              <span class="multiagent-chevron" data-icon="chevron"></span>
+            </summary>
+            <div class="multiagent-settings">
+              <label class="multiagent-execution">
+                <span>执行方式</span>
+                <select id="multiagent-execution">
+                  <option value="relay">顺序接力</option>
+                  <option value="parallel">并行分支</option>
+                </select>
+              </label>
+              <fieldset class="multiagent-participants">
+                <legend>参与者</legend>
+                <div id="multiagent-options"></div>
+              </fieldset>
+            </div>
+          </details>
+          <form class="composer" id="composer-form">
+            <div id="attachment-list" class="attachment-list" hidden></div>
+            <input type="file" id="attachment-input" accept=".txt,.md,.mdx,.json,.jsonl,.yaml,.yml,.toml,.ini,.csv,.tsv,.log,.js,.mjs,.cjs,.jsx,.ts,.tsx,.py,.rs,.go,.java,.kt,.c,.h,.cpp,.hpp,.cs,.css,.scss,.html,.xml,.svg,.sql,.sh,.ps1,.bat,.gitignore,.env" multiple hidden />
+            <label class="sr-only" for="prompt">发送给 Agent 的消息</label>
+            <textarea id="prompt" rows="2" maxlength="25000" placeholder="描述任务，或输入 @ 指派 Agent"></textarea>
+            <div id="command-menu" class="command-menu" role="listbox" aria-label="Agent 指令" hidden></div>
+            <div class="composer-toolbar">
+              <div class="composer-pickers">
+                <button class="attach-button add-button" type="button" id="commands-open" aria-label="打开任务菜单" title="指派、协作与附件" data-icon="plus"></button>
+                <button class="attach-button" type="button" id="attach-files" aria-label="添加文本或代码文件" title="添加文本或代码文件（最多 3 个）" data-icon="paperclip" hidden></button>
+                <div class="picker-select">
+                  <button class="picker picker-trigger" type="button" title="选择下一条消息使用的 Agent" aria-expanded="false"><span class="agent-initial" aria-hidden="true">A</span><span class="picker-value"></span><span class="picker-chevron" data-icon="chevron"></span></button>
+                  <select id="agent-picker" aria-label="选择 Agent" hidden></select>
+                </div>
+                <div class="picker-select model-pill" data-cascade='[{"label":"模型","select":"#model-picker","placeholder":"搜索模型…"},{"label":"推理等级","select":"#effort-select","effort":true}]' data-effort-chip="#effort-select">
+                  <button class="picker picker-trigger" type="button" title="选择模型与推理等级" aria-expanded="false"><span data-icon="cube"></span><span class="picker-value"></span><span class="picker-chevron" data-icon="chevron"></span></button>
+                  <select id="model-picker" aria-label="选择模型" hidden></select>
+                </div>
+                <div class="picker-select composer-permission">
+                  <button class="picker picker-trigger" type="button" title="使用当前 Agent 的默认权限" aria-expanded="false" disabled><span data-icon="shield"></span><span class="picker-value">默认权限</span><span class="picker-chevron" data-icon="chevron"></span></button>
+                  <select id="home-mode-picker" aria-label="选择权限模式" hidden disabled><option value="">默认权限</option></select>
+                </div>
+              </div>
+              <div class="composer-actions"><span id="prompt-count" class="prompt-count" hidden>0/25000</span><button type="button" class="send-button" id="action-button" data-mode="send" aria-label="发送消息" data-icon="arrow-up"></button></div>
+            </div>
+          </form>
+
+        </div>
+      </main>
+    </div>
+    <div id="toast" class="toast" role="status" hidden></div>
+    <div id="thinking-controls" hidden></div>
+    <button id="refresh-models" type="button" hidden>刷新模型</button>
+    <p id="model-status" class="model-status sr-only" aria-live="polite"></p>
+    <dialog id="dialog"><div id="dialog-content"></div></dialog>
+    <dialog id="handoff-dialog" class="handoff-dialog" aria-labelledby="handoff-title">
+      <form id="handoff-form">
+        <h2 id="handoff-title">交接给另一位 Agent</h2>
+        <p id="handoff-description" class="schedule-zone">接手的 Agent 会收到这份摘要，并在当前对话继续。</p>
+        <fieldset id="handoff-fields" class="handoff-fields">
+          <div class="settings-form-grid">
+            <label class="dialog-field">接手 Agent<select name="configId" required></select></label>
+            <label class="dialog-field">模型<select name="model"></select></label>
+          </div>
+          <label class="dialog-field">交接摘要<textarea name="context" required maxlength="12000" rows="5" aria-describedby="handoff-description" placeholder="已完成、待处理和下一步"></textarea></label>
+        </fieldset>
+        <p id="handoff-status" class="schedule-zone" role="status" hidden></p>
+        <p id="handoff-error" class="handoff-error" role="alert" hidden></p>
+        <div class="schedule-actions">
+          <button type="submit" class="primary-button" id="handoff-submit" disabled>确认交接</button>
+          <button type="submit" class="text-button" id="handoff-discard" hidden>放弃这次交接</button>
+          <button type="button" class="secondary-button" id="handoff-close">关闭</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="task-context-dialog" class="handoff-dialog" aria-labelledby="task-context-title">
+      <form id="task-context-form">
+        <h2 id="task-context-title">任务约定</h2>
+        <p id="task-context-scope" class="dialog-description">换 Agent 后也会带上这些约定。</p>
+        <label class="sr-only" for="task-context-text">约定内容</label>
+        <textarea id="task-context-text" aria-describedby="task-context-scope" name="text" rows="4" maxlength="2000" placeholder="写下要保留的要求、决定或待办"></textarea>
+        <p id="task-context-error" class="handoff-error" role="alert" hidden></p>
+        <details id="task-context-preview" hidden>
+          <summary>预览交接历史</summary>
+          <div id="task-context-excerpts" aria-live="polite"></div>
+        </details>
+        <div class="schedule-actions">
+          <button type="submit" class="primary-button" id="task-context-save">保存</button>
+          <button type="button" class="secondary-button" id="task-context-close">关闭</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="workspace-move-dialog" class="handoff-dialog" aria-labelledby="workspace-move-title">
+      <form id="workspace-move-form">
+        <h2 id="workspace-move-title">移动到工作区</h2>
+        <p class="dialog-description">后续消息将在目标目录执行。历史归属和原目录文件保留。</p>
+        <p id="workspace-move-source" class="schedule-zone"></p>
+        <label class="dialog-field">目标工作区<select name="projectId"></select></label>
+        <p id="workspace-move-error" class="handoff-error" role="alert" hidden></p>
+        <div class="schedule-actions">
+          <button type="submit" class="primary-button" id="workspace-move-submit" disabled>确认移动</button>
+          <button type="submit" class="text-button" id="workspace-move-discard" hidden>放弃移动</button>
+          <button type="button" class="secondary-button" id="workspace-move-close">关闭</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

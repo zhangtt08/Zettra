@@ -1,0 +1,1 @@
+{"identifier":"notice-window","description":"Local task notification events only.","windows":["notice"],"permissions":["core:event:default"]}

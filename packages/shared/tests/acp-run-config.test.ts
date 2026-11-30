@@ -1,0 +1,517 @@
+import { describe, expect, it } from 'vitest';
+import { createPlanModeConfigOption } from 'acp-extension-core';
+
+import {
+  deriveModelReasoningEffortsFromLegacyModelIds,
+  getStaticBuiltinAcpCapabilities,
+  resolveAgentRunConfigSelection,
+  summarizeAgentRunConfigCapabilities,
+  type AcpCapabilityCacheEntry,
+} from '../src';
+
+describe('builtin independent Plan preflight', () => {
+  it.each(['codex', 'grok', 'kimi', 'deepseek'] as const)(
+    'dispatches boolean Plan for %s without selecting a permission mode',
+    (agentType) => {
+      const capability = getStaticBuiltinAcpCapabilities('builtin', agentType);
+      expect(capability?.configOptions.find((option) => option.id === 'plan_mode')).toEqual({
+        ...createPlanModeConfigOption(false),
+        options: [],
+      });
+      expect(summarizeAgentRunConfigCapabilities(capability).planMode).toBe(true);
+      for (const planMode of [true, false]) {
+        expect(resolveAgentRunConfigSelection({ planMode }, capability)).toEqual({
+          configOptionValues: { plan_mode: planMode },
+        });
+      }
+    }
+  );
+});
+
+/** Legacy Codex agent: reasoning effort, a boolean fast toggle, and collaboration mode. */
+const codexCapability = (): AcpCapabilityCacheEntry => ({
+  cliType: 'builtin',
+  agentType: 'codex',
+  modes: [],
+  models: [],
+  configOptions: [
+    {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: 'agent',
+      options: [
+        { value: 'agent', name: 'Agent' },
+        { value: 'read-only', name: 'Read-only' },
+      ],
+    },
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: 'gpt-5.6-sol',
+      options: [
+        { value: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' },
+        { value: 'gpt-5.4-mini', name: 'GPT-5.4-Mini' },
+      ],
+    },
+    {
+      id: 'reasoning_effort',
+      name: 'Reasoning effort',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: 'medium',
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+    {
+      id: 'fast-mode',
+      name: 'Fast mode',
+      category: 'model_config',
+      type: 'boolean',
+      currentValue: false,
+      options: [],
+    },
+    {
+      id: 'collaboration_mode',
+      name: 'Collaboration mode',
+      category: 'collaboration_mode',
+      type: 'select',
+      currentValue: 'default',
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'plan', name: 'Plan' },
+      ],
+    },
+  ],
+  fetchedAt: 1,
+});
+
+/** Claude-shaped agent: `effort` by category, `fast` toggle, planning as a permission mode. */
+const claudeCapability = (): AcpCapabilityCacheEntry => ({
+  cliType: 'builtin',
+  agentType: 'claude',
+  modes: [],
+  models: [],
+  configOptions: [
+    {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: 'auto',
+      options: [
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan Mode' },
+      ],
+    },
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: 'default',
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'opus', name: 'Opus' },
+      ],
+    },
+    {
+      id: 'effort',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: 'default',
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+    {
+      id: 'fast',
+      name: 'Fast',
+      category: 'model_config',
+      type: 'select',
+      currentValue: 'off',
+      options: [
+        { value: 'off', name: 'Off' },
+        { value: 'on', name: 'On' },
+      ],
+    },
+  ],
+  fetchedAt: 1,
+});
+
+describe('agent run config selection', () => {
+  it('maps the semantic selection onto Codex option ids', () => {
+    expect(
+      resolveAgentRunConfigSelection(
+        {
+          modelId: 'gpt-5.4-mini',
+          reasoningEffort: 'high',
+          fastMode: true,
+          planMode: true,
+        },
+        codexCapability()
+      )
+    ).toEqual({
+      modelId: 'gpt-5.4-mini',
+      configOptionValues: {
+        reasoning_effort: 'high',
+        'fast-mode': true,
+        collaboration_mode: 'plan',
+      },
+      // This agent published no per-model breakdown, and the selection switches
+      // away from the probed model, so effort/fast cannot be checked offline.
+      validatedConfigIds: ['reasoning_effort'],
+      unverifiedSelections: ['reasoningEffort=high', 'fastMode=true'],
+    });
+  });
+
+  it('turns toggles off with the value shape the option declares', () => {
+    expect(
+      resolveAgentRunConfigSelection({ fastMode: false, planMode: false }, codexCapability())
+    ).toEqual({
+      configOptionValues: { 'fast-mode': false, collaboration_mode: 'default' },
+    });
+  });
+
+  it.each([false, true])('dispatches Core plan_mode=%s without changing permissions', (enabled) => {
+    const capability = codexCapability();
+    capability.configOptions = [{ ...createPlanModeConfigOption(false), options: [] }];
+    expect(summarizeAgentRunConfigCapabilities(capability).planMode).toBe(true);
+    expect(resolveAgentRunConfigSelection({ planMode: enabled }, capability)).toEqual({
+      configOptionValues: { plan_mode: enabled },
+    });
+  });
+
+  it('prefers Core planning when both generations are advertised', () => {
+    const capability = codexCapability();
+    capability.configOptions?.push({ ...createPlanModeConfigOption(false), options: [] });
+    expect(resolveAgentRunConfigSelection({ planMode: true }, capability)).toEqual({
+      configOptionValues: { plan_mode: true },
+    });
+  });
+
+  it('rejects unknown plan option identities', () => {
+    const other = codexCapability();
+    other.configOptions = other.configOptions?.map((option) =>
+      option.id === 'collaboration_mode'
+        ? {
+            ...option,
+            id: 'plan-mode',
+            category: 'plan-mode',
+            currentValue: 'off',
+            options: [
+              { value: 'off', name: 'Off' },
+              { value: 'on', name: 'On' },
+            ],
+          }
+        : option
+    );
+    expect(() => resolveAgentRunConfigSelection({ planMode: true }, other)).toThrow(
+      'does not offer a plan mode'
+    );
+  });
+
+  it('selects the plan permission mode for agents without a plan toggle', () => {
+    expect(
+      resolveAgentRunConfigSelection(
+        { reasoningEffort: 'high', fastMode: true, planMode: true },
+        claudeCapability()
+      )
+    ).toEqual({
+      modeId: 'plan',
+      configOptionValues: { effort: 'high', fast: 'on' },
+    });
+  });
+
+  it('leaves the mode alone when a mode-based plan agent is asked not to plan', () => {
+    expect(resolveAgentRunConfigSelection({ planMode: false }, claudeCapability())).toEqual({});
+  });
+
+  it('rejects controls the agent does not offer instead of running with other settings', () => {
+    const capability: AcpCapabilityCacheEntry = {
+      ...codexCapability(),
+      configOptions: [],
+    };
+    expect(() => resolveAgentRunConfigSelection({ reasoningEffort: 'high' }, capability)).toThrow(
+      /does not offer a reasoning effort option/
+    );
+    expect(() => resolveAgentRunConfigSelection({ fastMode: true }, capability)).toThrow(
+      /does not offer a fast mode option/
+    );
+    expect(() => resolveAgentRunConfigSelection({ planMode: true }, capability)).toThrow(
+      /does not offer a plan mode/
+    );
+  });
+
+  it('refuses to select anything when the agent has reported no capabilities', () => {
+    expect(() => resolveAgentRunConfigSelection({ modelId: 'gpt-5.4-mini' }, undefined)).toThrow(
+      /ACP capabilities are unavailable/
+    );
+    expect(resolveAgentRunConfigSelection({}, undefined)).toEqual({});
+    expect(resolveAgentRunConfigSelection(undefined, codexCapability())).toEqual({});
+  });
+
+  it('summarizes what a caller may choose per agent', () => {
+    expect(summarizeAgentRunConfigCapabilities(codexCapability())).toEqual({
+      modes: [
+        { id: 'agent', name: 'Agent' },
+        { id: 'read-only', name: 'Read-only' },
+      ],
+      configOptions: codexCapability().configOptions?.map(
+        ({ currentValue: _current, ...option }) => option
+      ),
+      models: [
+        { id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' },
+        { id: 'gpt-5.4-mini', name: 'GPT-5.4-Mini' },
+      ],
+      reasoningEffortValues: ['low', 'medium', 'high'],
+      measuredForModelId: 'gpt-5.6-sol',
+      fastMode: true,
+      planMode: true,
+    });
+    expect(summarizeAgentRunConfigCapabilities(claudeCapability()).planMode).toBe(true);
+    expect(summarizeAgentRunConfigCapabilities(undefined)).toEqual({
+      modes: [],
+      configOptions: [],
+      models: [],
+      reasoningEffortValues: [],
+      fastMode: false,
+      planMode: false,
+    });
+  });
+
+  it('reports effort per model when the agent published the breakdown', () => {
+    const summary = summarizeAgentRunConfigCapabilities({
+      ...codexCapability(),
+      modelReasoningEfforts: {
+        'gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh'],
+        'gpt-5.4-mini': ['low', 'medium'],
+      },
+    });
+
+    expect(summary.models).toEqual([
+      {
+        id: 'gpt-5.6-sol',
+        name: 'GPT-5.6-Sol',
+        reasoningEffortValues: ['low', 'medium', 'high', 'xhigh'],
+      },
+      { id: 'gpt-5.4-mini', name: 'GPT-5.4-Mini', reasoningEffortValues: ['low', 'medium'] },
+    ]);
+    // The flat list still describes only the probed model.
+    expect(summary.measuredForModelId).toBe('gpt-5.6-sol');
+  });
+
+  it('validates effort against the model being selected, not the probed one', () => {
+    const capability: AcpCapabilityCacheEntry = {
+      ...codexCapability(),
+      modelReasoningEfforts: {
+        'gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh'],
+        'gpt-5.4-mini': ['low', 'medium'],
+      },
+    };
+
+    // `xhigh` is absent from the probed model's snapshot options but valid for
+    // the model being selected: it must be accepted and marked pre-validated so
+    // the caller's snapshot check does not reject it.
+    expect(
+      resolveAgentRunConfigSelection(
+        { modelId: 'gpt-5.6-sol', reasoningEffort: 'xhigh' },
+        capability
+      )
+    ).toEqual({
+      modelId: 'gpt-5.6-sol',
+      configOptionValues: { reasoning_effort: 'xhigh' },
+      validatedConfigIds: ['reasoning_effort'],
+    });
+
+    // Valid for the probed model, unsupported by the target model.
+    expect(() =>
+      resolveAgentRunConfigSelection(
+        { modelId: 'gpt-5.4-mini', reasoningEffort: 'high' },
+        capability
+      )
+    ).toThrow(/Invalid reasoning effort for model gpt-5\.4-mini.*Allowed values: low, medium/s);
+  });
+
+  it('flags selections it cannot verify offline instead of pretending they hold', () => {
+    // No per-model breakdown: a model switch makes effort and fast unverifiable.
+    const resolved = resolveAgentRunConfigSelection(
+      { modelId: 'gpt-5.4-mini', reasoningEffort: 'high', fastMode: true },
+      codexCapability()
+    );
+
+    expect(resolved.unverifiedSelections).toEqual(['reasoningEffort=high', 'fastMode=true']);
+    expect(resolved.configOptionValues).toEqual({
+      reasoning_effort: 'high',
+      'fast-mode': true,
+    });
+
+    // Staying on the probed model keeps the snapshot authoritative.
+    expect(
+      resolveAgentRunConfigSelection({ reasoningEffort: 'high', fastMode: true }, codexCapability())
+        .unverifiedSelections
+    ).toBeUndefined();
+  });
+
+  it('recovers the per-model effort breakdown from a legacy model[effort] list', () => {
+    expect(
+      deriveModelReasoningEffortsFromLegacyModelIds([
+        'gpt-5.6-sol[low]',
+        'gpt-5.6-sol[high]',
+        'gpt-5.6-sol[high]',
+        'gpt-5.4-mini[low]',
+      ])
+    ).toEqual({
+      'gpt-5.6-sol': ['low', 'high'],
+      'gpt-5.4-mini': ['low'],
+    });
+    expect(deriveModelReasoningEffortsFromLegacyModelIds(['opus', 'sonnet'])).toBeUndefined();
+    expect(deriveModelReasoningEffortsFromLegacyModelIds([])).toBeUndefined();
+  });
+
+  it('falls back to legacy modes/models when the agent reports no config options', () => {
+    const legacy: AcpCapabilityCacheEntry = {
+      cliType: 'builtin',
+      agentType: 'kimi',
+      modes: [
+        { id: 'default', name: 'Default' },
+        { id: 'plan', name: 'Plan' },
+      ],
+      models: [{ modelId: 'k2', name: 'Kimi K2' }],
+      fetchedAt: 1,
+    };
+    expect(summarizeAgentRunConfigCapabilities(legacy)).toEqual({
+      modes: legacy.modes,
+      configOptions: [],
+      models: [{ id: 'k2', name: 'Kimi K2' }],
+      reasoningEffortValues: [],
+      fastMode: false,
+      planMode: true,
+    });
+    expect(resolveAgentRunConfigSelection({ planMode: true }, legacy)).toEqual({ modeId: 'plan' });
+  });
+
+  it('discovers all advertised option ids without categories or current values', () => {
+    const summary = summarizeAgentRunConfigCapabilities({
+      modes: [{ id: 'default', name: 'Agent' }],
+      models: [],
+      configOptions: [
+        {
+          id: 'permission_mode',
+          name: 'Permission',
+          type: 'select',
+          currentValue: 'ask',
+          options: [
+            { value: 'ask', name: 'Ask' },
+            { value: 'always-approve', name: 'Always approve' },
+          ],
+        },
+        { id: 'custom_toggle', name: 'Custom', type: 'boolean', currentValue: true, options: [] },
+        {
+          id: 'interaction',
+          name: 'Interaction',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'default',
+          options: [{ value: 'plan', name: 'Plan' }],
+        },
+      ],
+    });
+    expect(summary.modes).toEqual([
+      { id: 'default', name: 'Agent' },
+      { id: 'plan', name: 'Plan' },
+    ]);
+    expect(summary.configOptions).toEqual([
+      {
+        id: 'permission_mode',
+        name: 'Permission',
+        type: 'select',
+        options: [
+          { value: 'ask', name: 'Ask' },
+          { value: 'always-approve', name: 'Always approve' },
+        ],
+      },
+      { id: 'custom_toggle', name: 'Custom', type: 'boolean', options: [] },
+      {
+        id: 'interaction',
+        name: 'Interaction',
+        category: 'mode',
+        type: 'select',
+        options: [{ value: 'plan', name: 'Plan' }],
+      },
+    ]);
+  });
+});
+
+describe('MCP run config against declared per-model controls', () => {
+  // A Claude probe that ran on model-a: no effort option, no Fast option.
+  const probedClaudeCapability = (): AcpCapabilityCacheEntry => ({
+    cliType: 'builtin',
+    agentType: 'claude',
+    modes: [],
+    models: [
+      { modelId: 'model-a', name: 'A' },
+      { modelId: 'model-b', name: 'B' },
+    ],
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'model-a',
+        options: [
+          { value: 'model-a', name: 'A' },
+          { value: 'model-b', name: 'B' },
+        ],
+      },
+    ],
+    declaredModelControls: {
+      'model-a': { fastMode: false },
+      'model-b': { effortValues: ['low', 'high'], fastMode: true },
+    },
+    fetchedAt: 1,
+  });
+
+  it("maps effort and Fast onto the adapter's own ids for the target model", () => {
+    const resolution = resolveAgentRunConfigSelection(
+      { modelId: 'model-b', reasoningEffort: 'default', fastMode: true },
+      probedClaudeCapability()
+    );
+    expect(resolution.configOptionValues).toEqual({ effort: 'default', fast: true });
+    expect(resolution.validatedConfigIds).toEqual(expect.arrayContaining(['effort', 'fast']));
+    expect(summarizeAgentRunConfigCapabilities(probedClaudeCapability()).models).toEqual([
+      { id: 'model-a', name: 'A', reasoningEffortValues: [] },
+      { id: 'model-b', name: 'B', reasoningEffortValues: ['default', 'low', 'high'] },
+    ]);
+  });
+
+  it('rejects what the target model declares it does not have', () => {
+    expect(() =>
+      resolveAgentRunConfigSelection(
+        { modelId: 'model-a', reasoningEffort: 'low' },
+        probedClaudeCapability()
+      )
+    ).toThrow(/does not offer a reasoning effort/);
+    expect(() =>
+      resolveAgentRunConfigSelection(
+        { modelId: 'model-a', fastMode: true },
+        probedClaudeCapability()
+      )
+    ).toThrow(/does not offer fast mode/);
+    expect(
+      resolveAgentRunConfigSelection(
+        { modelId: 'model-a', fastMode: false },
+        probedClaudeCapability()
+      ).configOptionValues
+    ).toBeUndefined();
+  });
+});

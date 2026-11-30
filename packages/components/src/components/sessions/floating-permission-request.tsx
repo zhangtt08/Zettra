@@ -1,0 +1,888 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import * as stylex from '@stylexjs/stylex';
+import { ChevronDown, ChevronLeft, ChevronRight, CircleStop } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { Button, ButtonGroup } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import {
+  createAskUserQuestionPermissionOutcome,
+  isAskUserQuestionPermissionMeta,
+  parseAskUserQuestionPermissionMeta,
+  type AskUserQuestionAnswers,
+  type MessageContent,
+  type SessionDoc,
+  type SessionHistory,
+  type SessionId,
+  type SessionStatus,
+} from '@lody/shared';
+import { Menu } from '@/ui/menu';
+import { ScrollArea } from '@lody/ui/scroll-area';
+import { cn } from '@/lib/utils';
+import { withClassName } from '@/lib/stylex';
+import { ConversationColumn } from '@/components/shared/conversation-column';
+import { usePermissionResponse } from '@/hooks/use-permission-response';
+import { useKeyboardAwareScrollIntoView } from '@/hooks/use-keyboard-aware-scroll-into-view';
+import {
+  resolveDismissOptionId,
+  resolvePermissionHeading,
+  resolvePermissionOptionDescription,
+  resolvePermissionOptionTone,
+  resolvePermissionQuestionKind,
+  resolvePermissionReason,
+  resolvePermissionSubject,
+  resolveSuggestedOptionId,
+  type PermissionOption,
+  type PermissionQuestionKind,
+  type PermissionRequest,
+} from '@/lib/permission-request-presentation';
+import { AskUserQuestionCard } from './ask-user-question-card';
+
+export type { PermissionOption };
+
+type ToolCallContent = Extract<MessageContent, { type: 'tool_call' }>;
+
+interface PendingPermission {
+  /** The turn the request lives on, so responding addresses it directly. */
+  turnId: string;
+  toolCall: ToolCallContent;
+  permission: PermissionRequest;
+  isAskUserQuestion: boolean;
+}
+
+function findPendingPermissions(history: SessionDoc['history'] | undefined): PendingPermission[] {
+  if (!history?.length) return [];
+
+  const results: PendingPermission[] = [];
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i] as SessionHistory | undefined;
+    if (!entry) continue;
+    const items = (entry.items ?? []) as unknown as MessageContent[];
+    for (let j = 0; j < items.length; j++) {
+      const item = items[j];
+      if (
+        item &&
+        item.type === 'tool_call' &&
+        (item as ToolCallContent).permissionRequest &&
+        !(item as ToolCallContent).permissionRequest?.outcome
+      ) {
+        const tc = item as ToolCallContent;
+        const permission = tc.permissionRequest!;
+        results.push({
+          turnId: entry.id,
+          toolCall: tc,
+          permission,
+          isAskUserQuestion: isAskUserQuestionPermissionMeta(permission._meta),
+        });
+      }
+    }
+  }
+  return results;
+}
+
+export function hasPendingAskUserQuestion(
+  sessionStatus: SessionStatus | undefined,
+  sessionHistory: SessionDoc['history'] | undefined
+): boolean {
+  if (sessionStatus?.type !== 'requestPermission' && sessionStatus?.type !== 'running')
+    return false;
+  const pending = findPendingPermissions(sessionHistory);
+  return pending.some((entry) => entry.isAskUserQuestion);
+}
+
+export function hasPendingPermissionRequest(
+  sessionStatus: SessionStatus | undefined,
+  sessionHistory: SessionDoc['history'] | undefined
+): boolean {
+  if (sessionStatus?.type !== 'requestPermission' && sessionStatus?.type !== 'running')
+    return false;
+  return findPendingPermissions(sessionHistory).length > 0;
+}
+
+// =============================================================================
+// Styles
+// =============================================================================
+
+/**
+ * A block inside a card: the region rung. Its named token collapses into the
+ * card in Vesper, so it is the card mixed toward the ink, as the settings
+ * editors' blocks are.
+ */
+const REGION = `color-mix(in oklab, transparent, ${colors.label} 4%)`;
+const MONO = 'var(--font-mono, ui-monospace, monospace)';
+
+const styles = stylex.create({
+  /**
+   * It stands in the composer's place, so it is the composer's rung and scale:
+   * a card of small controls, not a dialog. The question, what it is about,
+   * and one row of answers.
+   */
+  card: {
+    boxSizing: 'border-box',
+    minWidth: 0,
+    maxWidth: '100%',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    padding: space[3],
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    color: colors.label,
+    outlineStyle: 'none',
+  },
+  header: { display: 'flex', alignItems: 'flex-start', gap: space[2], minWidth: 0 },
+  headerText: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    flexGrow: 1,
+    minWidth: 0,
+  },
+  title: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 600,
+  },
+  description: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
+  /** The corner: which request of how many, and the way out. */
+  corner: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+    marginBlockStart: '-4px',
+    marginInlineEnd: `calc(-1 * ${space[1.5]})`,
+    fontSize: text.footnoteSize,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  positionLabel: { paddingInline: '2px' },
+
+  /** What would run or be touched, exactly: a block of the card, in code. */
+  subject: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: space[3],
+    maxHeight: '9.5em',
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    backgroundColor: REGION,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    fontFamily: MONO,
+    fontSize: text.footnoteSize,
+    lineHeight: '18px',
+  },
+  subjectBody: { flexGrow: 1, minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+  subjectLine: { display: 'block' },
+  subjectWhere: {
+    flexShrink: 0,
+    maxWidth: '40%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.tertiaryLabel,
+  },
+
+  status: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  statusError: { color: colors.destructive },
+
+  /**
+   * The answers: one row at the end, one split button per kind of answer —
+   * refuse, then allow — each showing its one-time answer, with the answers
+   * that change what happens from now on ("don't ask again", "block this
+   * host") in its menu, where a provider's long sentence reads naturally.
+   */
+  footer: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    paddingTop: space[1],
+  },
+  split: {
+    minWidth: 0,
+    maxWidth: '100%',
+  },
+  optionLabel: {
+    minWidth: 0,
+    maxWidth: '32em',
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+  },
+  menuLabel: { paddingBlock: space[1.5], textAlign: 'start' },
+  menuChevron: { width: '12px', height: '12px', flexShrink: 0 },
+
+  queueStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '2px',
+    marginBottom: space[1],
+    fontSize: text.footnoteSize,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+});
+
+// =============================================================================
+// The prompt
+// =============================================================================
+
+export interface PermissionPromptPosition {
+  /** Zero-based. */
+  index: number;
+  total: number;
+  onPrevious: () => void;
+  onNext: () => void;
+}
+
+export interface PermissionPromptProps {
+  toolCall: ToolCallContent;
+  permission: PermissionRequest;
+  onSelect: (optionId: string) => void;
+  /** The option whose answer is on its way; every option waits for it. */
+  sendingOptionId?: string | null;
+  /** Why the last answer did not arrive. */
+  error?: string | null;
+  /** False while this client cannot answer yet (the workspace is connecting). */
+  isReady?: boolean;
+  /** Where this request sits among the pending ones, when there is more than one. */
+  position?: PermissionPromptPosition;
+  /** Stop the agent instead of answering. */
+  onStop?: () => void;
+  /** Take keyboard focus on arrival when nothing else holds it. */
+  autoFocus?: boolean;
+  className?: string;
+}
+
+/**
+ * One permission request at the composer's scale: the question and why, what
+ * it is about, and one row of answers at the end — a split button for refusing
+ * and one for allowing, each showing its one-time answer (the suggestion
+ * primary) with the standing answers in its menu. A long shown answer moves
+ * its family into a compact menu trigger. Option names stay the provider's
+ * own words, never rewritten, and opening a menu submits no answer.
+ *
+ * Keyboard: the arrows walk the answers starting from the suggested one, Enter
+ * or Space presses the one focused, and Escape refuses once. Enter on the card
+ * itself does nothing: a person typing a message when the request replaced the
+ * composer must not approve it with the Enter meant for their message.
+ */
+export function PermissionPrompt({
+  toolCall,
+  permission,
+  onSelect,
+  sendingOptionId = null,
+  error = null,
+  isReady = true,
+  position,
+  onStop,
+  autoFocus = false,
+  className,
+}: PermissionPromptProps) {
+  const { t } = useTranslation();
+  const cardRef = useRef<HTMLDivElement>(null);
+  const answerRefs = useRef(new Map<string, HTMLButtonElement>());
+  const questionKind = resolvePermissionQuestionKind(toolCall.kind);
+  const heading = resolvePermissionHeading(permission) ?? t(QUESTION_KEYS[questionKind]);
+  const reason = resolvePermissionReason(permission);
+  const subject = resolvePermissionSubject(toolCall);
+  const subjectText =
+    subject?.type === 'text' && !restates(subject.text, heading) ? subject.text : null;
+  const suggestedOptionId = resolveSuggestedOptionId(permission);
+  const dismissOptionId = resolveDismissOptionId(permission.options);
+  const disabled = !isReady || sendingOptionId !== null;
+
+  // Two families of answer, refuse and allow (an unknown kind keeps the allow
+  // family's company: it is an answer, not a refusal). Each shows one answer —
+  // the suggestion if it is in the family, else its one-time answer — and keeps
+  // the rest behind its chevron, in the provider's order.
+  const families = useMemo(() => {
+    const build = (members: PermissionOption[], onceTone: 'allow' | 'reject') => {
+      if (members.length === 0) return null;
+      const main =
+        members.find((option) => option.optionId === suggestedOptionId) ??
+        members.find((option) => resolvePermissionOptionTone(option) === onceTone) ??
+        members[0]!;
+      return { main, more: members.filter((option) => option !== main) };
+    };
+    const refuse = permission.options.filter((option) => {
+      const tone = resolvePermissionOptionTone(option);
+      return tone === 'reject' || tone === 'rejectAlways';
+    });
+    const allow = permission.options.filter((option) => !refuse.includes(option));
+    return [build(refuse, 'reject'), build(allow, 'allow')].filter(
+      (family): family is { main: PermissionOption; more: PermissionOption[] } => family !== null
+    );
+  }, [permission.options, suggestedOptionId]);
+  const answers = families.map((family) => family.main);
+  const sendingFamily = families.find(
+    (family) =>
+      family.main.optionId === sendingOptionId ||
+      family.more.some((option) => option.optionId === sendingOptionId)
+  );
+
+  useEffect(() => {
+    if (!autoFocus) return;
+    const active = document.activeElement;
+    // Never take focus from something a person is using: only from nothing,
+    // which is where it lands when the composer this prompt replaced unmounts.
+    if (active && active !== document.body) return;
+    cardRef.current?.focus({ preventScroll: true });
+  }, [autoFocus, permission.requestId]);
+
+  const focusAnswer = (optionId: string | null | undefined) => {
+    if (!optionId) return;
+    answerRefs.current.get(optionId)?.focus();
+  };
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape') {
+      if (dismissOptionId && !disabled) {
+        event.preventDefault();
+        onSelect(dismissOptionId);
+      }
+      return;
+    }
+    const forward = event.key === 'ArrowDown' || event.key === 'ArrowRight';
+    const backward = event.key === 'ArrowUp' || event.key === 'ArrowLeft';
+    if (!forward && !backward) return;
+    event.preventDefault();
+    const currentIndex = answers.findIndex(
+      (option) => answerRefs.current.get(option.optionId) === document.activeElement
+    );
+    if (currentIndex === -1) {
+      // The first step lands on the suggestion, whichever arrow it was: its
+      // family's shown answer, even when the suggestion itself is in a menu.
+      const suggestedFamily = families.find(
+        (family) =>
+          family.main.optionId === suggestedOptionId ||
+          family.more.some((option) => option.optionId === suggestedOptionId)
+      );
+      focusAnswer(suggestedFamily?.main.optionId ?? answers[answers.length - 1]?.optionId);
+      return;
+    }
+    const step = forward ? 1 : -1;
+    const next = answers[(currentIndex + step + answers.length) % answers.length];
+    focusAnswer(next?.optionId);
+  };
+
+  const renderFamily = (family: { main: PermissionOption; more: PermissionOption[] }) => {
+    const { main, more } = family;
+    const description = resolvePermissionOptionDescription(main);
+    const tone = resolvePermissionOptionTone(main);
+    // Keep sentences in the reading surface. Full-width characters consume
+    // two places in this conservative compact-control label budget.
+    const menuOnly =
+      Array.from(main.name).reduce(
+        (width, character) => width + (character.codePointAt(0)! > 255 ? 2 : 1),
+        0
+      ) > 32;
+    const variant = main.optionId === suggestedOptionId ? 'primary' : 'secondary';
+    const registerAnswer = (node: HTMLButtonElement | null) => {
+      if (node) answerRefs.current.set(main.optionId, node);
+      else answerRefs.current.delete(main.optionId);
+    };
+    const renderOptions = (options: PermissionOption[]) => (
+      <Menu.Content side="top" align="end">
+        {options.map((option) => (
+          <Menu.Item
+            key={option.optionId}
+            data-tone={resolvePermissionOptionTone(option)}
+            onClick={() => onSelect(option.optionId)}
+          >
+            <span {...stylex.props(styles.optionLabel, styles.menuLabel)}>{option.name}</span>
+          </Menu.Item>
+        ))}
+      </Menu.Content>
+    );
+    if (menuOnly) {
+      const label =
+        tone === 'reject' || tone === 'rejectAlways'
+          ? t('sessions.permission.refuseChoices', 'Decline')
+          : tone === 'allow' || tone === 'allowAlways'
+            ? t('sessions.permission.allowChoices', 'Allow')
+            : t('sessions.permission.otherChoices', 'Choose an answer');
+      return (
+        <Menu.Root key={main.optionId}>
+          <Menu.Trigger
+            render={
+              <Button ref={registerAnswer} variant={variant} size="small" disabled={disabled} />
+            }
+          >
+            {sendingFamily === family ? <Spinner size="small" /> : null}
+            {label}
+            <ChevronDown aria-hidden="true" {...stylex.props(styles.menuChevron)} />
+          </Menu.Trigger>
+          {renderOptions(
+            permission.options.filter((option) => option === main || more.includes(option))
+          )}
+        </Menu.Root>
+      );
+    }
+    return (
+      <ButtonGroup key={main.optionId} {...stylex.props(styles.split)}>
+        <Button
+          ref={registerAnswer}
+          variant={variant}
+          size="small"
+          disabled={disabled}
+          title={description ?? undefined}
+          aria-keyshortcuts={main.optionId === dismissOptionId ? 'Escape' : undefined}
+          data-tone={resolvePermissionOptionTone(main)}
+          onClick={() => onSelect(main.optionId)}
+        >
+          {sendingFamily === family ? <Spinner size="small" /> : null}
+          {main.name}
+        </Button>
+        {more.length > 0 ? (
+          <Menu.Root>
+            <Menu.Trigger
+              render={
+                <Button
+                  variant={main.optionId === suggestedOptionId ? 'primary' : 'secondary'}
+                  size="small"
+                  icon
+                  disabled={disabled}
+                  aria-label={t('sessions.permission.moreAnswers', 'More answers')}
+                />
+              }
+            >
+              <ChevronDown aria-hidden="true" />
+            </Menu.Trigger>
+            {renderOptions(more)}
+          </Menu.Root>
+        ) : null}
+      </ButtonGroup>
+    );
+  };
+
+  return (
+    <div
+      ref={cardRef}
+      role="group"
+      tabIndex={-1}
+      aria-label={heading}
+      onKeyDown={handleKeyDown}
+      {...withClassName(stylex.props(styles.card), className)}
+    >
+      <div {...stylex.props(styles.header)}>
+        <div {...stylex.props(styles.headerText)}>
+          <p {...stylex.props(styles.title)}>{heading}</p>
+          {reason ? <p {...stylex.props(styles.description)}>{reason}</p> : null}
+          {subjectText ? <p {...stylex.props(styles.description)}>{subjectText}</p> : null}
+        </div>
+        {(position && position.total > 1) || onStop ? (
+          <div {...stylex.props(styles.corner)}>
+            {position && position.total > 1 ? <PositionControl position={position} /> : null}
+            {onStop ? (
+              <Button
+                variant="ghost"
+                size="small"
+                icon
+                aria-label={t('sessions.permission.stop', 'Stop the agent')}
+                title={t('sessions.permission.stop', 'Stop the agent')}
+                onClick={onStop}
+              >
+                <CircleStop aria-hidden="true" />
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {subject && subject.type !== 'text' ? (
+        <div
+          {...stylex.props(styles.subject)}
+          aria-label={t('sessions.permission.subject', 'What the agent wants to do')}
+        >
+          <span {...stylex.props(styles.subjectBody)}>
+            {subject.type === 'command'
+              ? subject.command
+              : subject.paths.map((path) => (
+                  <span key={path} {...stylex.props(styles.subjectLine)}>
+                    {path}
+                  </span>
+                ))}
+          </span>
+          {subject.type === 'command' && subject.cwd ? (
+            <span {...stylex.props(styles.subjectWhere)} title={subject.cwd}>
+              {t('sessions.permission.inDirectory', 'in {{path}}', { path: subject.cwd })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {subject?.type === 'command' && subject.truncated ? (
+        <p role="note" {...stylex.props(styles.status, styles.statusError)}>
+          {t(
+            'sessions.permission.commandTruncated',
+            'This command is longer than 1 KB and only its beginning is shown. Approve only if you trust the rest.'
+          )}
+        </p>
+      ) : null}
+
+      {error ? (
+        <p role="alert" {...stylex.props(styles.status, styles.statusError)}>
+          {error}
+        </p>
+      ) : !isReady ? (
+        <p {...stylex.props(styles.status)}>
+          {t('sessions.permission.connecting', 'Connecting to the workspace…')}
+        </p>
+      ) : null}
+
+      <div {...stylex.props(styles.footer)}>{families.map(renderFamily)}</div>
+    </div>
+  );
+}
+
+/** Whether a line only says again what the question already asked. */
+const restates = (line: string, heading: string) => {
+  const words = (value: string) =>
+    new Set(
+      value
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter((word) => word.length > 3)
+    );
+  const headingWords = words(heading);
+  if (headingWords.size === 0) return false;
+  const textWords = words(line);
+  let shared = 0;
+  for (const word of headingWords) if (textWords.has(word)) shared++;
+  return shared === headingWords.size && textWords.size <= headingWords.size;
+};
+
+const QUESTION_KEYS: Record<PermissionQuestionKind, string> = {
+  command: 'sessions.permission.question.command',
+  edit: 'sessions.permission.question.edit',
+  delete: 'sessions.permission.question.delete',
+  move: 'sessions.permission.question.move',
+  read: 'sessions.permission.question.read',
+  search: 'sessions.permission.question.search',
+  fetch: 'sessions.permission.question.fetch',
+  plan: 'sessions.permission.question.plan',
+  tool: 'sessions.permission.question.tool',
+};
+
+function PositionControl({ position }: { position: PermissionPromptPosition }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <Button
+        variant="ghost"
+        size="small"
+        icon
+        aria-label={t('sessions.permission.previous', 'Previous request')}
+        onClick={position.onPrevious}
+      >
+        <ChevronLeft aria-hidden="true" />
+      </Button>
+      <span {...stylex.props(styles.positionLabel)}>
+        {t('sessions.permission.position', '{{index}}/{{total}}', {
+          index: position.index + 1,
+          total: position.total,
+        })}
+      </span>
+      <Button
+        variant="ghost"
+        size="small"
+        icon
+        aria-label={t('sessions.permission.next', 'Next request')}
+        onClick={position.onNext}
+      >
+        <ChevronRight aria-hidden="true" />
+      </Button>
+    </>
+  );
+}
+
+// =============================================================================
+// The live surface
+// =============================================================================
+
+export interface FloatingPermissionRequestProps {
+  sessionId: SessionId;
+  sessionStatus: SessionStatus | undefined;
+  sessionHistory: SessionDoc['history'] | undefined;
+  /** Stop the agent instead of answering; the composer holding Stop is hidden. */
+  onStop?: () => void;
+}
+
+type Sending = { requestId: string; optionId: string } | null;
+type SendError = { requestId: string; message: string } | null;
+
+/**
+ * Where a person answers what the agent is waiting on. It takes the composer's
+ * place — the answer is the next thing the conversation needs from them — and
+ * it is the ONLY live surface: the conversation shows the request's place in
+ * the turn, never a second set of buttons.
+ *
+ * Requests are asked one at a time. Several can be pending (parallel tool
+ * calls); the prompt says which one of how many this is and walks between
+ * them, and answering one brings up the next in the same place.
+ */
+export function FloatingPermissionRequest({
+  sessionId,
+  sessionStatus,
+  sessionHistory,
+  onStop,
+}: FloatingPermissionRequestProps) {
+  const { t } = useTranslation();
+  const { respondToPermission, isReady } = usePermissionResponse();
+  const askQuestionScrollRef = useRef<HTMLDivElement>(null);
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [sending, setSending] = useState<Sending>(null);
+  const [sendError, setSendError] = useState<SendError>(null);
+  const lastIndexRef = useRef(0);
+
+  const pendingList = useMemo(() => {
+    if (sessionStatus?.type !== 'requestPermission' && sessionStatus?.type !== 'running') return [];
+    return findPendingPermissions(sessionHistory);
+  }, [sessionStatus, sessionHistory]);
+
+  useKeyboardAwareScrollIntoView(askQuestionScrollRef);
+
+  // The request on screen: the one chosen, or — once it is answered and gone —
+  // the one that took its place, so answering walks forward rather than back.
+  const selectedIndex = pendingList.findIndex(
+    (entry) => entry.permission.requestId === selectedRequestId
+  );
+  const index =
+    selectedIndex !== -1
+      ? selectedIndex
+      : Math.min(lastIndexRef.current, Math.max(0, pendingList.length - 1));
+  lastIndexRef.current = index;
+  const current = pendingList[index];
+
+  const respond = useCallback(
+    async (
+      entry: PendingPermission,
+      optionId: string,
+      outcome: Parameters<typeof respondToPermission>[2]
+    ) => {
+      if (!isReady || sending) return;
+      setSending({ requestId: entry.permission.requestId, optionId });
+      setSendError(null);
+      try {
+        await respondToPermission(sessionId, entry.permission.requestId, outcome, {
+          turnId: entry.turnId,
+        });
+      } catch (error) {
+        console.error('Failed to respond to permission request:', error);
+        setSendError({
+          requestId: entry.permission.requestId,
+          message: t(
+            'sessions.permission.sendFailed',
+            "Your answer didn't reach the agent. Try again."
+          ),
+        });
+      } finally {
+        setSending(null);
+      }
+    },
+    [isReady, respondToPermission, sending, sessionId, t]
+  );
+
+  if (!current) return null;
+
+  const requestId = current.permission.requestId;
+  const sendingOptionId = sending?.requestId === requestId ? sending.optionId : null;
+  const error = sendError?.requestId === requestId ? sendError.message : null;
+  const position: PermissionPromptPosition | undefined =
+    pendingList.length > 1
+      ? {
+          index,
+          total: pendingList.length,
+          onPrevious: () =>
+            setSelectedRequestId(
+              pendingList[(index - 1 + pendingList.length) % pendingList.length]!.permission
+                .requestId
+            ),
+          onNext: () =>
+            setSelectedRequestId(
+              pendingList[(index + 1) % pendingList.length]!.permission.requestId
+            ),
+        }
+      : undefined;
+
+  // Keep each pending form mounted across request navigation. Only the current
+  // one is visible and answerable; removing a request releases its local draft.
+  return (
+    <>
+      <ScrollArea
+        hidden={!current.isAskUserQuestion}
+        className={cn(
+          'mx-3 mb-[calc(0.5rem+var(--native-keyboard-height,0px))]',
+          'max-h-[calc(100dvh-var(--native-keyboard-height,0px)-4rem)]',
+          'transition-[margin-bottom] duration-[250ms] ease-out'
+        )}
+        viewportClassName={cn(
+          'overscroll-contain',
+          'pb-[max(0px,var(--safe-area-bottom,0px)-var(--native-keyboard-height,0px))]'
+        )}
+        viewportRef={askQuestionScrollRef}
+      >
+        <ConversationColumn>
+          {position ? (
+            <div {...stylex.props(styles.queueStrip)}>
+              <PositionControl position={position} />
+            </div>
+          ) : null}
+          {pendingList
+            .filter((entry) => entry.isAskUserQuestion)
+            .map((entry) => {
+              const isCurrent = entry.permission.requestId === requestId;
+              return (
+                <div
+                  key={`${sessionId}:${entry.permission.requestId}`}
+                  hidden={!isCurrent}
+                  inert={!isCurrent}
+                >
+                  <QuestionRequest
+                    entry={entry}
+                    isReady={isReady && isCurrent}
+                    sendingOptionId={
+                      sending?.requestId === entry.permission.requestId ? sending.optionId : null
+                    }
+                    error={
+                      sendError?.requestId === entry.permission.requestId ? sendError.message : null
+                    }
+                    onRespond={respond}
+                  />
+                </div>
+              );
+            })}
+        </ConversationColumn>
+      </ScrollArea>
+      {!current.isAskUserQuestion ? (
+        <div className="mx-3 mb-2">
+          <ConversationColumn>
+            <PermissionPrompt
+              key={`${sessionId}:${requestId}`}
+              toolCall={current.toolCall}
+              permission={current.permission}
+              isReady={isReady}
+              sendingOptionId={sendingOptionId}
+              error={error}
+              position={position}
+              onStop={onStop}
+              autoFocus
+              onSelect={(optionId) => {
+                void respond(current, optionId, { outcome: 'selected', optionId });
+              }}
+            />
+          </ConversationColumn>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+const getOptionIdByKind = (
+  options: PermissionOption[],
+  predicate: (option: PermissionOption) => boolean
+): string | null => options.find(predicate)?.optionId ?? null;
+
+function QuestionRequest({
+  entry,
+  isReady,
+  sendingOptionId,
+  error,
+  onRespond,
+}: {
+  entry: PendingPermission;
+  isReady: boolean;
+  sendingOptionId: string | null;
+  error: string | null;
+  onRespond: (
+    entry: PendingPermission,
+    optionId: string,
+    outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2]
+  ) => Promise<void>;
+}) {
+  const permission = entry.permission;
+  const meta = useMemo(
+    () => parseAskUserQuestionPermissionMeta(permission._meta),
+    [permission._meta]
+  );
+  const { answerOptionId, cancelOptionId } = useMemo(() => {
+    const options = permission.options;
+    const answer =
+      getOptionIdByKind(options, (option) => option.optionId === 'answer') ??
+      getOptionIdByKind(options, (option) => option.kind?.startsWith('allow') === true) ??
+      options[0]?.optionId ??
+      null;
+    const cancel =
+      getOptionIdByKind(
+        options,
+        (option) =>
+          option.optionId !== answer &&
+          (option.kind?.startsWith('deny') === true || option.kind?.startsWith('reject') === true)
+      ) ??
+      options.find((option) => option.optionId !== answer)?.optionId ??
+      null;
+    return { answerOptionId: answer, cancelOptionId: cancel };
+  }, [permission.options]);
+
+  if (!meta) return null;
+
+  return (
+    <AskUserQuestionCard
+      meta={meta}
+      mode={{
+        kind: 'interactive',
+        isReady,
+        disabled: false,
+        error,
+        isPendingSubmit: sendingOptionId !== null && sendingOptionId === answerOptionId,
+        isPendingCancel: sendingOptionId !== null && sendingOptionId === cancelOptionId,
+        onSubmit: (answers: AskUserQuestionAnswers) => {
+          if (!answerOptionId) return;
+          void onRespond(
+            entry,
+            answerOptionId,
+            createAskUserQuestionPermissionOutcome(answerOptionId, answers, meta)
+          );
+        },
+        onCancel: () => {
+          if (!cancelOptionId) return;
+          void onRespond(entry, cancelOptionId, {
+            outcome: 'selected',
+            optionId: cancelOptionId,
+          });
+        },
+      }}
+    />
+  );
+}

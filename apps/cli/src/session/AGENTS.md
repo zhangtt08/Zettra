@@ -1,0 +1,116 @@
+# apps/cli/src/session
+
+`CLAUDE.md` links here; edit this file.
+
+[Docs](README.md); [worktree rules](worktree/AGENTS.md).
+
+## Authorization and identity
+
+- Authorize machines through injected access with the source CLI token; MCP verifies the frozen Turn requester:
+  [../mcp/AGENTS.md](../mcp/AGENTS.md).
+- Workspace Machine RPC authenticates no member; never pass an untrusted requester.
+- Live status requires target-daemon Machine RPC, never durable metadata.
+- Require frozen human identity and pre-launch `humanInputReceipts`; recover via receipts,
+  never role/author. [Rules](../orchestration/AGENTS.md).
+- Host-scope Machine/Provider credentials; frozen Turn owns attribution/auth/commits;
+  the trusted conversation owner owns GitHub network auth.
+- Git: owner uses local config, no profile query; others never read it.
+  `CloudPort` profiles: 60s deadline, retry failures, reject placeholders.
+  Attribution never restarts ACP; owner changes retire it.
+
+## Dispatch
+
+- Queue promotion keeps frozen fields; remove only after history+activation succeed.
+- Missing meta is unknown: retain the TTL-bounded RPC stash until meta or a definitive verdict.
+- Subscribe to RPC offers before Doc Room join/sync. Never dispatch in the RPC handler;
+  history sync is the durable fallback, not a fast path.
+- Missing history never advances `lastHandledUserMsgId`: set its permanent one-shot
+  `lastMissingHistoryUserMsgId` and surface `chat_failed`.
+- Retire an already-terminal stale activation into `settledActivationUserMsgId`; never claim the
+  marker or rewrite `latestUserMsgId`, and report settled only if none survives.
+- Never replay late history; recovery is a new send. Last row per ID; stop no-progress repairs.
+- Only `hasPendingUserTurnActivation` tests pending turns; consumers never compare its pointers.
+- Stop data: control doc; meta: pointer. Never scan old docs for work or change active presence
+  here (`../lib/loro/session-active-presence.ts`).
+- Bound reconciliation per README; no per-trigger scans/throttles.
+
+## Turn execution
+
+- Gate LIST writes on user-entry sync (`turn-history-gate.ts`, 20s), never status/meta.
+- Goals obey [this contract](../../../../specs/session-goal-control.md).
+- Stop ends steer waits, not the owner fiber. Drain raw ACP or confirm termination, then clear
+  presence before reuse. [Inbox admission](../orchestration/AGENTS.md); execution IDs stay fixed.
+  Assistant ids use `userTurnId`; `invocation` owns source/requester/config; steer replaces it.
+- Only dispatch producers publish `latestUserMsgId` with history via `appendUserTurn`
+  or Roost's `accept_input_and_dispatch` queue. Save human provenance first;
+  guard live history/meta and newer activation; keep producer-specific tombstones.
+- Turn execution writes only `processingUserMsgId`/`lastHandledUserMsgId`; start/terminal
+  paths never read-await-rewrite other slots.
+- Never steer after cancellation or infer delivery from it. Stop uses
+  preserve/discard and cancels pre-Stop queued eligibility; Edit & Resend uses preserve/keep,
+  access revocation preserve/discard. Limit create/restore fences to initialization.
+- Promote only proven non-delivery via `steerTurnStatuses`, never producer pointers.
+  Unknown never replays; RPC ACKs never revive history. Surface recovery errors.
+- Config uses owner signal; fence post-interrupt mutations.
+- Resume must REOPEN the in-progress assistant entry, clearing
+  `finished`/`endedAt`/`permissionWaitMs` there only; never write `finished=false` from teardown.
+- Keep JSON-RPC/transport matching in `acp-error-classification.ts`: disposed/stale `-32603` =
+  `agent_disconnected`, Harness compression mismatch = `acp_session_storage_incompatible`.
+- Stale ACP: retry once before output; retire, retain cleanup and the Turn. Never retry submitted Inbox inputs, including human-plus-batch.
+- Agent-input turns skip only completion notices. Use the completed invocation's exact input.
+- No ACP updates: `recordSilentTurnFailure`, not `setDispatchHandled`. Read
+  `turnProducedVisibleOutput` before `finalizeTurn` clears it; finalize, advance pointers, fail open.
+- Diff content comes only from the CLI-local ACP evidence store; GitHub `diffStats` use PR compare
+  semantics; `session-diff-stats-target.ts` skips, never overwrites, a good total.
+
+## Lifecycle
+
+- [Roost](README.md#roost-history-paging): gate owner/backend. No keyring/rotation/fallback,
+  removed-history revival, uncertain steer replay/retry or log/receipt pruning. Atomic edits/digests/metadata;
+  agent v2/renderer v3. SDK owns input/permission/branch; local causes+RPC stage/code/ID.
+  Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
+- `Session.createAgent` gates each ACP spawn; failures reject JSON-RPC. Terminals use protocol argv (`sh -c` for unsplit commands only). Managed Codex reused-refresh startup
+  retries once after process cleanup, delay, and live Provider recheck; other auth errors do not.
+- Child tabs reuse parent workspace. No per-session `MachineMeta` paths:
+  machines publish `['dotlodyPath']`; frontends derive paths.
+- `sandbox.spawn` returning OUTPUT requires `captureOutput: true` and a 4 MiB buffer cap;
+  ACP stdio does not capture.
+- Start failures: [rules](README.md#start-failures).
+- Shutdown: `cleanUp({ keepWorkspaceDocumentOpen: true })`, MessageHandler's final flush,
+  then `cleanUp()`; never close the doc first.
+
+## Sagas
+
+- ACP processes and worktrees start at dispatch, never while a draft is typed. Answer
+  `session/prepare`/`-cancel` at once as no-ops (prepare: accepted duplicate), with no access check
+  ([decision](../../../../.agents/notes/implemented/simplification/2026-10-16-remove-draft-session-preparation.md)).
+- Credentials are runtime leases: a failed creation releases that generation; local has none.
+- Reject nested child Sessions; ownership resolves one parent hop.
+- Fork and continuation share `resolveSessionAcpTargetId`; source runtime config copies only at its matching user-turn fence.
+- Fork commits at `persistPendingChanges()`, never cloud sync. Persist its placeholder
+  before ACP; failed commits terminate and durably delete the target. Post-commit
+  display projections stay outside compensation.
+- Active-turn fork requires advertised `_meta.lody.forkAtTurn = { version: 1 }`; pass adapter
+  `_meta.lody.turnId` unchanged as `acpTurnId`, and reuse source Git identity only for an exact requester.
+  New-worktree forks require native support, persist target-doc `forkOperation` before return,
+  publish target meta only after final commit, clean ACP/worktree/branch with a durable failed
+  receipt, and stay idempotent on retry.
+- Fork recovery fail-closes interrupted operations found ONLY in machine-local markers
+  under `withForkOperationLock`; never enumerate/open rooms for candidates or clean unowned docs.
+- Copied-profile preparation preserves targets/markers offline without compensation/deletion;
+  reopen targets before quarantining markers outside live discovery.
+- Edit-and-resend prepares `forkAtTurn` (`session/new` for the first User), cancels the exact
+  turn, waits for release, then commits history/meta. Its barrier excludes queue promotion,
+  dispatch and steer. Keep the queue, User attribution/config/attachments; use new turn/ACP ids.
+  Never replay transcript or roll back files.
+
+## Access
+
+- Never write per-session `sessionLaunchConfig`: the first `session/create` payload is transient,
+  resume and dispatch resolve from agent config/project, and the legacy row is fallback only.
+- Dispatch access: local policy, then optional-cloud three-state. The owner cache or a member
+  allow confirmed <1h ago may allow offline; `remote_missing`/definitive `denied` fail the turn;
+  `indeterminate` stays pending behind `verifyMachineAccessWithRetry()`. A throw is never denial.
+- Only confirmed backend verdicts write caches (allow refreshes `verifiedAt`, deny clears,
+  `indeterminate` nothing). Owner hits recheck with `forceBackendVerification`; member
+  entries bind requester, project, CLI account and Machine.

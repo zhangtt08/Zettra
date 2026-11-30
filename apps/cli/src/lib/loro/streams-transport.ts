@@ -1,0 +1,92 @@
+import {
+  requirePlaintextWorkspaceStreamsContent,
+  type WorkspaceStreamsContent,
+} from '@lody/shared/workspace-streams-content';
+import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
+import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
+import { RepoSyncError, RepoTransportError } from 'loro-repo';
+import { registerLoroSyncErrorFormatter } from '../../utils/format-error';
+import {
+  CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
+  getLoroMetaStreamId,
+  getLoroStreamIdForDocId,
+  getLoroStreamsShardUrls,
+  isCodeCollabFileIndexFlockDocId,
+  isCodeCollabFileIndexSignalFlockDocId,
+  LORO_STREAMS_BUCKET_ID,
+  streamsSnapshotCodec,
+  type WorkspaceId,
+} from '@lody/shared';
+import type { LoroRepo } from 'loro-repo';
+import { StreamsTransportAdapter, createRepoStreamsPersistence } from 'loro-repo/transport/streams';
+import type { Logger } from '@/utils/logger';
+import type { LoroStreamsTokenProviderLegacy } from '@lody/platform';
+import { prepareCliStreamsGatewayBaseUrl } from './streams-access';
+
+const { getLoroSyncDiagnostic, formatLoroSyncError } = createLoroSyncErrorTools({
+  RepoSyncError,
+  RepoTransportError,
+});
+registerLoroSyncErrorFormatter(formatLoroSyncError);
+
+export type CliStreamsTransport = {
+  adapter: StreamsTransportAdapter;
+  gatewayBaseUrl: string;
+  tokenProvider: LoroStreamsTokenProviderLegacy;
+};
+
+export async function createCliStreamsTransport(args: {
+  content: WorkspaceStreamsContent;
+  workspaceId: WorkspaceId;
+  tokenProvider: LoroStreamsTokenProviderLegacy;
+  repo: LoroRepo;
+  /**
+   * LoroDoc room cursors only. Meta and named Flock cursors are replica-bound:
+   * `SqliteRepoStore` restores each one in the same transaction as the data it
+   * covers, so a process can never resume past state its own replica lacks.
+   */
+  documentRemoteCursorStore: RemoteCursorStore;
+  logger: Logger;
+}): Promise<CliStreamsTransport> {
+  requirePlaintextWorkspaceStreamsContent(args.content);
+  const tokenProvider = args.tokenProvider;
+  const gatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(tokenProvider);
+
+  return {
+    gatewayBaseUrl,
+    tokenProvider,
+    adapter: new StreamsTransportAdapter({
+      diagnostics: (event) => {
+        const diagnostic = getLoroSyncDiagnostic(event);
+        if (diagnostic) {
+          args.logger[diagnostic.level]('[loro-streams] transport failure', {
+            workspaceId: args.workspaceId,
+            ...diagnostic,
+          });
+        }
+      },
+      bucketId: LORO_STREAMS_BUCKET_ID,
+      metaStreamId: getLoroMetaStreamId(args.workspaceId),
+      docStreamId: (docId) => getLoroStreamIdForDocId(args.workspaceId, docId),
+      flockDocStreamId: (flockDocId) => flockDocId,
+      flockDocStreamTtlMs: (flockDocId) =>
+        isCodeCollabFileIndexFlockDocId(flockDocId) ||
+        isCodeCollabFileIndexSignalFlockDocId(flockDocId)
+          ? CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS
+          : undefined,
+      auth: tokenProvider.createAuthCallback(),
+      // Every cursor save first awaits the covered resource's durability
+      // barrier (`persistMetaNow` / `persistDocNow` / `persistFlockDocNow`).
+      persistence: createRepoStreamsPersistence(args.repo, {
+        documentRemoteCursorStore: args.documentRemoteCursorStore,
+      }),
+      snapshotCodec: streamsSnapshotCodec,
+      baseUrl: gatewayBaseUrl,
+      shardUrls: getLoroStreamsShardUrls(gatewayBaseUrl, tokenProvider.getShardHostSuffix()),
+      snapshotUpload: {
+        canUpload: async () => true,
+        debounceMs: 5_000,
+      },
+    }),
+  };
+}

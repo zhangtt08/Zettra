@@ -1,0 +1,22 @@
+{
+  "name": "agent-studio-desktop",
+  "version": "1.13.68",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "prepare:ui": "node scripts/prepare-ui.mjs",
+    "prepare:runtime": "node scripts/prepare-runtime.mjs",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:local": "tauri build --config src-tauri/tauri.local-build.conf.json -- --locked",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.4"
+  },
+  "dependencies": {
+    "dompurify": "3.4.17",
+    "marked": "18.1.1"
+  }
+}

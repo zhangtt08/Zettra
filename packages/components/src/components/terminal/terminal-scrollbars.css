@@ -1,0 +1,15 @@
+/* Terminal overflow geometry; native scrollbar appearance comes from the
+   product baseline in tailwind/scrollbars.css. */
+.lody-terminal-panel .xterm .xterm-viewport {
+  overflow-y: overlay !important;
+  scrollbar-gutter: auto !important;
+}
+
+.lody-terminal-tab-strip {
+  overflow-x: overlay;
+  scrollbar-gutter: auto;
+}
+
+.lody-terminal-tab-strip::-webkit-scrollbar {
+  height: 6px;
+}

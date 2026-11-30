@@ -1,0 +1,561 @@
+import { buildDraftUserHistoryEntry } from '@/lib/session-attachment-draft';
+import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import { acceptSessionUserTurn } from '../lib/session-send-admission';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { arrayMove } from '@dnd-kit/sortable';
+import {
+  getServerNow,
+  normalizeSessionInputBlocks,
+  normalizeSessionTurnInputConfig,
+  type MessageQueueItem,
+  type MessageQueueItemInput,
+} from '@lody/shared';
+import type { SessionHistory, SessionHistoryInput, SessionId, SessionMeta } from '@lody/shared';
+import { v4 as uuidv4 } from 'uuid';
+import { useAtomValue } from 'jotai';
+import {
+  activeWorkspaceRuntimeAtom,
+  type SessionDocInput,
+  type SessionDocState,
+  type SessionDocStore,
+} from '@/atoms/runtime';
+import { browserOnlineAtom } from '@/atoms/control-connection';
+import type { RoomSyncState } from '@/lib/room-sync-state';
+import { subscribeLatestOnAnimationFrame } from '@/lib/latest-frame-subscription';
+import { subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
+
+declare global {
+  interface Window {
+    currentMirror?: () => SessionDocState;
+    currentSessionDoc?: unknown;
+    sessionState?: SessionDocState;
+  }
+}
+
+export type PushMessageQueueInput = Omit<
+  MessageQueueItemInput,
+  '$cid' | 'timestamp' | 'userTurnId' | 'operationId' | 'isEditing' | 'editingStartedAt'
+> & {
+  isEditing?: boolean;
+  editingStartedAt?: number;
+  timestamp?: string;
+  userTurnId?: string;
+  operationId?: string;
+  attachments?: SessionAttachmentDraft[];
+};
+
+export type UseSessionDocResult = {
+  /** Control-plane state (session, queue, preview, fork, cursor, runtime config). */
+  doc: SessionDocState;
+  /**
+   * Windowed access to the turns; null until the store is loaded. Components
+   * must read history only through this view.
+   */
+  history: ConversationView | null;
+  addHistory: (
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
+    options?: {
+      dispatch?: boolean;
+      guideExpectedTurnId?: string;
+      attachments?: SessionAttachmentDraft[];
+      onAccepted?: () => void;
+    }
+  ) => Promise<{ entry: SessionHistory }>;
+  pushMessageQueue: (
+    item: PushMessageQueueInput,
+    options?: { onAccepted?: () => void }
+  ) => Promise<void>;
+  removeMessageQueueItem: (cid: string) => Promise<void>;
+  updateMessageQueueItem: (
+    cid: string,
+    updater: (item: MessageQueueItem) => MessageQueueItem
+  ) => Promise<void>;
+  reorderMessageQueueItem: (activeCid: string, overCid: string) => Promise<void>;
+  updateHistoryEntry: (
+    historyId: string,
+    updater: (entry: SessionHistoryInput) => SessionHistoryInput
+  ) => Promise<void>;
+  /** Resolves when all pending local CRDT changes have been flushed to the server. */
+  waitUntilSynced: () => Promise<void>;
+  ready: boolean;
+  synced: boolean;
+  /** Raw room sync state; `synced` collapses this + browser online into a boolean. */
+  syncState: RoomSyncState;
+};
+
+export type UseSessionDocOptions = {
+  enabled?: boolean;
+  syncEnabled?: boolean;
+};
+
+export type UseSessionDocSyncStateResult = {
+  ready: boolean;
+  synced: boolean;
+  syncState: RoomSyncState;
+  hasLocalHistory: boolean;
+};
+
+type SessionHistoryHint = Pick<
+  SessionMeta,
+  'lastMessageAt' | 'latestUserMsgId' | 'lastHandledUserMsgId' | 'processingUserMsgId'
+>;
+
+export function sessionMetaSuggestsHistory(session: SessionHistoryHint | null | undefined) {
+  return Boolean(
+    session?.latestUserMsgId ||
+    session?.lastHandledUserMsgId ||
+    session?.processingUserMsgId ||
+    typeof session?.lastMessageAt === 'number'
+  );
+}
+
+export function useSessionDoc(
+  sessionId: SessionId,
+  options: UseSessionDocOptions = {}
+): UseSessionDocResult {
+  const enabled = options.enabled ?? true;
+  const syncEnabled = options.syncEnabled ?? enabled;
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const browserOnline = useAtomValue(browserOnlineAtom);
+  const fallbackDoc = useMemo<SessionDocInput>(
+    () => ({
+      session: { id: sessionId },
+      mq: [],
+      humanInputReceipts: {},
+      cancelRequest: undefined,
+      forkOperation: undefined,
+      notification: undefined,
+      preview: undefined,
+      externalHistoryCursor: undefined,
+      acpRuntimeConfig: undefined,
+    }),
+    [sessionId]
+  );
+  // An already-open store renders in the first commit: switching to a cached
+  // conversation must not paint an empty frame while a promise settles.
+  const [loadedStore, setLoadedStore] = useState<SessionDocStore | null>(
+    () => (enabled && runtime?.peekSessionStore?.(sessionId)) || null
+  );
+  const [ready, setReady] = useState(() => loadedStore !== null);
+  const [syncState, setSyncState] = useState<RoomSyncState>(
+    () => loadedStore?.getSyncState() ?? 'idle'
+  );
+  const [state, setState] = useState<SessionDocState>(
+    () => loadedStore?.getState() ?? (fallbackDoc as SessionDocState)
+  );
+  useEffect(() => {
+    let cancelled = false;
+    let acquiredStore = false;
+    let unsubscribe: (() => void) | null = null;
+    let unsubscribeSyncState: (() => void) | null = null;
+    // Dev-only debug globals would pin the doc in production; track what this
+    // effect instance published so cleanup only clears its own values.
+    let debugStore: SessionDocStore | null = null;
+    let debugSessionState: SessionDocState | null = null;
+    const openStore = enabled && runtime ? runtime.peekSessionStore?.(sessionId) : undefined;
+    if (openStore) {
+      // Show the open store now; the acquire below only takes the reference.
+      setLoadedStore(openStore);
+      setState(openStore.getState());
+      setSyncState(openStore.getSyncState());
+      setReady(true);
+    } else {
+      setReady(false);
+      setSyncState('idle');
+      setState(fallbackDoc as SessionDocState);
+    }
+
+    if (!enabled) {
+      setLoadedStore(null);
+      return () => {
+        // no-op
+      };
+    }
+
+    if (!runtime) {
+      setLoadedStore(null);
+      return () => {
+        // no-op
+      };
+    }
+
+    void (async () => {
+      try {
+        const store = await runtime.acquireSessionStore(sessionId);
+        acquiredStore = true;
+        if (cancelled) {
+          runtime.releaseSessionStoreRef(sessionId);
+          acquiredStore = false;
+          return;
+        }
+        if (import.meta.env.DEV) {
+          debugStore = store;
+          window.currentSessionDoc = store.doc;
+          window.currentMirror = () => store.getState();
+        }
+        setLoadedStore(store);
+        const initialState = store.getState();
+        const initialSyncState = store.getSyncState();
+        setState(initialState);
+        setSyncState(initialSyncState);
+        setReady(true);
+        unsubscribeSyncState = store.subscribeSyncState((nextState) => {
+          if (!cancelled) {
+            setSyncState((prev) => (prev === nextState ? prev : nextState));
+          }
+        });
+        unsubscribe = subscribeLatestOnAnimationFrame<SessionDocState>({
+          subscribe: (listener) => store.subscribe(listener),
+          initialValue: initialState,
+          // Control-plane updates are small and rare; publish them right away.
+          shouldDefer: () => false,
+          onValue: (nextState) => {
+            if (cancelled) return;
+            setState((prev) => (prev === nextState ? prev : nextState));
+            if (import.meta.env.DEV) {
+              debugSessionState = nextState;
+              window.sessionState = nextState;
+            }
+          },
+        });
+      } catch (error) {
+        console.error('Failed to load session doc', { sessionId, error });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+      }
+      if (unsubscribeSyncState) {
+        unsubscribeSyncState();
+      }
+      if (import.meta.env.DEV) {
+        // Identity-checked clears: a newer session's effect may already have
+        // repointed these globals; never clobber that, but never leave a stale
+        // doc pinned either.
+        if (debugStore && window.currentSessionDoc === debugStore.doc) {
+          window.currentSessionDoc = undefined;
+          window.currentMirror = undefined;
+        }
+        if (debugSessionState && window.sessionState === debugSessionState) {
+          window.sessionState = undefined;
+        }
+      }
+      setLoadedStore(null);
+      if (acquiredStore) {
+        runtime.releaseSessionStoreRef(sessionId);
+      }
+    };
+  }, [enabled, fallbackDoc, runtime, sessionId]);
+
+  useEffect(() => {
+    if (!enabled || !syncEnabled || !loadedStore) {
+      return undefined;
+    }
+    return loadedStore.acquireSync();
+  }, [enabled, loadedStore, syncEnabled]);
+
+  const history = loadedStore?.history ?? null;
+
+  const withStore = useCallback(
+    async <T>(fn: (store: SessionDocStore) => Promise<T> | T): Promise<T> => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      // Always go through the ref-counted runtime helper. Do not shortcut via a
+      // locally cached store: in-flight async callbacks can outlive unmount, at
+      // which point the effect's ref is already released and the store may be
+      // disposed + unloaded under us.
+      return runtime.withSessionStore(sessionId, fn);
+    },
+    [runtime, sessionId]
+  );
+
+  const addHistory = useCallback(
+    async (
+      item: Omit<SessionHistoryInput, 'id'> & { id?: string },
+      writeOptions?: {
+        dispatch?: boolean;
+        guideExpectedTurnId?: string;
+        attachments?: SessionAttachmentDraft[];
+        onAccepted?: () => void;
+      }
+    ) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      const entry = { ...item, id: item.id ?? uuidv4() } as SessionHistory;
+      if (entry.role === 'user') {
+        await acceptSessionUserTurn(
+          runtime,
+          sessionId,
+          entry,
+          writeOptions?.guideExpectedTurnId
+            ? { kind: 'guide', expectedTurnId: writeOptions.guideExpectedTurnId }
+            : { kind: writeOptions?.dispatch ? 'dispatch' : 'history' },
+          undefined,
+          undefined,
+          writeOptions?.attachments,
+          writeOptions?.onAccepted
+        );
+        return { entry };
+      }
+      if (writeOptions?.dispatch) {
+        const inputConfig = normalizeSessionTurnInputConfig(entry.inputConfig);
+        const userId = entry.userId?.trim();
+        const timestamp = entry.timestamp?.trim();
+        if (!userId || !timestamp || !inputConfig) {
+          throw new Error(`Cannot dispatch invalid user history entry (sessionId=${sessionId})`);
+        }
+        await runtime.writer.appendSessionTurn(sessionId, entry, {
+          userTurnId: entry.id,
+          userId,
+          timestamp,
+          inputConfig: inputConfig as unknown as Record<string, unknown>,
+        });
+      } else {
+        await runtime.writer.appendSessionHistory(sessionId, entry);
+      }
+      return { entry };
+    },
+    [runtime, sessionId]
+  );
+
+  const pushMessageQueue = useCallback(
+    async (item: PushMessageQueueInput, writeOptions?: { onAccepted?: () => void }) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      const userTurnId = item.userTurnId ?? uuidv4();
+      const entry: Omit<MessageQueueItemInput, '$cid' | 'timestamp' | 'isEditing'> & {
+        isEditing: boolean;
+        timestamp: string;
+      } = {
+        ...item,
+        isEditing: item.isEditing ?? false,
+        editingStartedAt: item.editingStartedAt,
+        userTurnId,
+        operationId: item.operationId ?? `queue:${userTurnId}`,
+        timestamp: item.timestamp ?? new Date(getServerNow()).toISOString(),
+      };
+
+      const inputConfig = normalizeSessionTurnInputConfig(entry.acpSessionConfig);
+      const { attachments, ...wireEntry } = {
+        ...entry,
+        userTurnId,
+        attachments: item.attachments,
+      };
+      const pendingTurn = buildDraftUserHistoryEntry(
+        {
+          userId: entry.userId,
+          inputBlocks: normalizeSessionInputBlocks(inputConfig?.inputBlocks, entry.task),
+          timestamp: entry.timestamp,
+          inputConfig,
+        },
+        attachments
+      );
+      if (!pendingTurn) throw new Error('Queued message has no effective input');
+      await acceptSessionUserTurn(
+        runtime,
+        sessionId,
+        { ...pendingTurn, id: userTurnId } as SessionHistory,
+        { kind: 'queue' },
+        undefined,
+        { ...wireEntry, userTurnId },
+        attachments,
+        writeOptions?.onAccepted
+      );
+    },
+    [runtime, sessionId]
+  );
+
+  const removeMessageQueueItem = useCallback(
+    async (cid: string) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      await runtime.writer.removeSessionMessage(sessionId, cid);
+    },
+    [runtime, sessionId]
+  );
+
+  const updateMessageQueueItem = useCallback(
+    async (cid: string, updater: (item: MessageQueueItem) => MessageQueueItem) => {
+      // Updaters may return the same reference to signal a no-op; in that case we
+      // skip the CRDT write AND the messageQueueUpdatedAt bump so the dispatch
+      // watcher isn't woken for a write that didn't change anything. The updater
+      // is a function that can't cross the intent wire, so we apply it against the
+      // current snapshot renderer-side and send the resulting full item as a
+      // replacement patch.
+      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+      const idx = mq.findIndex((item) => item.$cid === cid);
+      if (idx < 0) {
+        return;
+      }
+      const current = mq[idx] as MessageQueueItem;
+      const next = updater(current);
+      if (next === current) {
+        return;
+      }
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      await runtime.writer.updateSessionMessage(
+        sessionId,
+        cid,
+        next as unknown as Record<string, unknown>
+      );
+    },
+    [withStore, runtime, sessionId]
+  );
+
+  const reorderMessageQueueItem = useCallback(
+    async (activeCid: string, overCid: string) => {
+      if (activeCid === overCid) {
+        return;
+      }
+      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+      const fromIndex = mq.findIndex((item) => item.$cid === activeCid);
+      const toIndex = mq.findIndex((item) => item.$cid === overCid);
+      if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) {
+        return;
+      }
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      // Full-order is idempotent and robust across the intent wire; compute the
+      // resulting `$cid` order renderer-side.
+      const orderedItemIds = arrayMove(mq, fromIndex, toIndex).map((item) => item.$cid);
+      await runtime.writer.reorderSessionMessages(sessionId, orderedItemIds);
+    },
+    [withStore, runtime, sessionId]
+  );
+
+  const updateHistoryEntry = useCallback(
+    async (historyId: string, updater: (entry: SessionHistoryInput) => SessionHistoryInput) => {
+      // The updater is a function that can't cross the intent wire; resolve it to
+      // the concrete replacement entry against the current turn and send that
+      // through the writer seam. Preserve the "not found → no-op" short-circuit.
+      const read = await withStore((store) => store.sessionData.history.readTurn(historyId));
+      const current = read.state === 'ready' ? read.turn : undefined;
+      if (!current) {
+        return;
+      }
+      const nextEntry = updater(current as unknown as SessionHistoryInput);
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      await runtime.writer.updateSessionHistory(sessionId, historyId, nextEntry);
+    },
+    [withStore, runtime, sessionId]
+  );
+
+  const waitUntilSynced = useCallback(async () => {
+    await withStore((store) => store.waitUntilSynced());
+  }, [withStore]);
+
+  return {
+    doc: state,
+    history,
+    addHistory,
+    pushMessageQueue,
+    removeMessageQueueItem,
+    updateMessageQueueItem,
+    reorderMessageQueueItem,
+    updateHistoryEntry,
+    waitUntilSynced,
+    ready,
+    synced: browserOnline && syncState === 'synced',
+    syncState,
+  };
+}
+
+export function useSessionDocSyncState(
+  sessionId: SessionId,
+  options: UseSessionDocOptions = {}
+): UseSessionDocSyncStateResult {
+  const enabled = options.enabled ?? true;
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const browserOnline = useAtomValue(browserOnlineAtom);
+  const [ready, setReady] = useState(false);
+  const [syncState, setSyncState] = useState<RoomSyncState>('idle');
+  const [hasLocalHistory, setHasLocalHistory] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let acquiredStore = false;
+    let releaseSync: (() => void) | null = null;
+    let unsubscribeStore: (() => void) | null = null;
+    let unsubscribeSyncState: (() => void) | null = null;
+    setReady(false);
+    setSyncState('idle');
+    setHasLocalHistory(false);
+
+    if (!enabled || !runtime) {
+      return () => {
+        // no-op
+      };
+    }
+
+    void (async () => {
+      try {
+        const store = await runtime.acquireSessionStore(sessionId);
+        acquiredStore = true;
+        if (cancelled) {
+          runtime.releaseSessionStoreRef(sessionId);
+          acquiredStore = false;
+          return;
+        }
+
+        const readHasLocalHistory = () => store.history.turnCount > 0;
+        setHasLocalHistory(readHasLocalHistory());
+        setSyncState(store.getSyncState());
+        setReady(true);
+        releaseSync = store.acquireSync();
+        unsubscribeStore = subscribeOnFrame(
+          (listener) => store.history.subscribe(listener),
+          () => {
+            if (!cancelled) {
+              const nextHasLocalHistory = readHasLocalHistory();
+              setHasLocalHistory((prev) =>
+                prev === nextHasLocalHistory ? prev : nextHasLocalHistory
+              );
+            }
+          }
+        );
+        unsubscribeSyncState = store.subscribeSyncState((nextState) => {
+          if (!cancelled) {
+            setSyncState((prev) => (prev === nextState ? prev : nextState));
+          }
+        });
+      } catch (error) {
+        console.error('Failed to load session doc sync state', { sessionId, error });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (unsubscribeSyncState) {
+        unsubscribeSyncState();
+      }
+      if (unsubscribeStore) {
+        unsubscribeStore();
+      }
+      if (releaseSync) {
+        releaseSync();
+      }
+      if (acquiredStore) {
+        runtime.releaseSessionStoreRef(sessionId);
+      }
+    };
+  }, [enabled, runtime, sessionId]);
+
+  return {
+    ready,
+    syncState,
+    synced: browserOnline && syncState === 'synced',
+    hasLocalHistory,
+  };
+}

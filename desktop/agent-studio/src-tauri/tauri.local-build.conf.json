@@ -1,0 +1,6 @@
+{
+  "identifier": "local.agentstudio.desktop.localbuild",
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

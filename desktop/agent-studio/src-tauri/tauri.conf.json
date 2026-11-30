@@ -1,0 +1,75 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Zettra",
+  "version": "1.13.68",
+  "identifier": "local.agentstudio.desktop",
+  "build": {
+    "beforeDevCommand": "node scripts/prepare-ui.mjs",
+    "beforeBuildCommand": "node scripts/prepare-ui.mjs",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Zettra",
+        "width": 1440,
+        "height": 960,
+        "minWidth": 940,
+        "minHeight": 680,
+        "decorations": false,
+        "shadow": true,
+        "resizable": true,
+        "center": true,
+        "backgroundColor": "#f6f7f4"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "license": "Apache-2.0",
+    "licenseFile": "../../../LICENSE",
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../dist/notices/LICENSE": "notices/LICENSE",
+      "../dist/notices/THIRD-PARTY-NOTICES.txt": "notices/THIRD-PARTY-NOTICES.txt",
+      "../runtime-dist/": "runtime/",
+      "../使用说明.txt": "使用说明.txt",
+      "../已知限制与反馈.txt": "已知限制与反馈.txt"
+    },
+    "shortDescription": "Zettra 本地引擎与桌面界面",
+    "icon": [
+      "icons/icon.ico",
+      "icons/32x32.png",
+      "icons/128x128.png"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": false
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU1ODI1MkU3ODgzNDRENEIKUldSTFRUU0k1MUtDNVFTNWU0UkV5VnNmZWUyY3RRZHMvMVpGVG1aQ1M4UUZkNmtuNTNERnBMSisK",
+      "requireSignedVersion": true
+    }
+  },
+  "mainBinaryName": "Zettra"
+}
