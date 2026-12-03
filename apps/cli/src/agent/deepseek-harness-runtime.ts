@@ -5,7 +5,8 @@ import { getDeepSeekHarnessProviderHome } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { pathToFileURL } from 'node:url';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
   ACP_EXTENSION_DSH_CAPABILITY_SOURCE_VERSION,
@@ -47,10 +48,9 @@ export function resolveDeepSeekHarnessSpawn(options: {
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;
-  workdir: string;
   platform?: NodeJS.Platform;
 }): { command: string; args: string[] } {
-  const { command, args, env, workdir } = options;
+  const { command, args, env } = options;
   if (
     (options.platform ?? process.platform) !== 'win32' ||
     command !== 'npx' ||
@@ -65,16 +65,21 @@ export function resolveDeepSeekHarnessSpawn(options: {
       .find((candidate) => candidate.toLowerCase() === name);
     return key ? env[key] : undefined;
   };
-  const directories = [workdir, ...(envValue('path') ?? '').split(';')];
+  const directories = (envValue('path') ?? '')
+    .split(';')
+    .map((directory) => directory.trim().replace(/^"|"$/g, ''))
+    .filter(isAbsolute);
+  // A running desktop can retain the PATH from before the standard MSI completed.
+  // Resolve the same local npm installation without treating a workspace as a launcher source.
+  for (const name of ['programw6432', 'programfiles', 'programfiles(x86)']) {
+    const parent = envValue(name);
+    if (parent && isAbsolute(parent)) directories.push(join(parent, 'nodejs'));
+  }
   const extensions = (envValue('pathext') ?? '.COM;.EXE;.BAT;.CMD').split(';');
-  for (const directory of directories) {
-    if (!directory) continue;
+  for (const directory of new Set(directories)) {
     for (const extension of extensions) {
-      const executable = resolve(
-        workdir,
-        directory.replace(/^"|"$/g, ''),
-        `npx${extension.toLowerCase()}`
-      );
+      if (!/^\.(?:com|exe|bat|cmd)$/i.test(extension)) continue;
+      const executable = join(directory, `npx${extension.toLowerCase()}`);
       if (!existsSync(executable)) continue;
       // Native shims already avoid cmd.exe and its 8191-character limit.
       if (/\.(exe|com)$/i.test(extension)) return { command: executable, args };
@@ -102,7 +107,7 @@ export function resolveDeepSeekHarnessSpawn(options: {
     }
   }
   throw new Error(
-    'Cannot launch DeepSeek Harness: npx was not found on PATH. Install Node.js with npm and retry.'
+    'Cannot launch DeepSeek Harness: npx was not found on PATH or in the standard Node.js install locations. Install Node.js with npm and retry.'
   );
 }
 
@@ -286,10 +291,24 @@ async function publishFileAtomically(filePath: string, contents: string): Promis
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporaryPath, contents, { mode: 0o600 });
   try {
-    await rename(temporaryPath, filePath);
-  } catch (error) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(temporaryPath, filePath);
+        return;
+      } catch (error) {
+        // On Windows, concurrent opens can temporarily deny replacement.
+        if (
+          process.platform !== 'win32' ||
+          (error as NodeJS.ErrnoException).code !== 'EPERM' ||
+          attempt === 4
+        ) {
+          throw error;
+        }
+        await delay(25 * (attempt + 1));
+      }
+    }
+  } finally {
     await rm(temporaryPath, { force: true });
-    throw error;
   }
 }
 

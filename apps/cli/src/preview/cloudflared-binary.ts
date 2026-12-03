@@ -139,19 +139,17 @@ export async function ensureCloudflaredBinary(options: {
         await mkdir(unpacked);
         const extracted = join(unpacked, executable);
         if (artifact.archive) {
-          await pipeline(
-            createReadStream(archive),
-            tar.x({
-              cwd: unpacked,
-              strict: true,
-              filter: (name, entry) =>
-                name === 'cloudflared' &&
-                'type' in entry &&
-                entry.type === 'File' &&
-                entry.size <= 128 * 1024 * 1024,
-            }),
-            { signal }
-          );
+          await tar.x({
+            input: createReadStream(archive, { signal }),
+            cwd: unpacked,
+            strict: true,
+            filter: (name, entry) =>
+              name === 'cloudflared' &&
+              'type' in entry &&
+              entry.type === 'File' &&
+              entry.size <= 128 * 1024 * 1024,
+          });
+          signal.throwIfAborted();
         } else {
           await rename(archive, extracted);
         }

@@ -37,6 +37,7 @@ export function saveAgentSnapshot(agents) {
       name: agent.name,
       viaMagpie: Boolean(agent.viaMagpie),
       supported: Boolean(agent.supported),
+      authRequired: agent.authRequired === true,
       agentType: agent.agentType || "",
       cliType: agent.cliType || "",
       models: models.slice(0, 64),
@@ -55,7 +56,7 @@ export function preserveNewerCapabilities(catalog, current) {
         cached.agentType !== agent.agentType || !(cached.fetchedAt > (agent.fetchedAt || 0))) return agent;
     // Keep newer evidence of an empty gateway, but never revive old gateway models.
     if (agent.viaMagpie && cached.models?.length) return agent;
-    return { ...agent, ...agentCapabilities(cached), fetchedAt: cached.fetchedAt };
+    return { ...agent, ...agentCapabilities(cached), authRequired: cached.authRequired === true, fetchedAt: cached.fetchedAt };
   });
 }
 

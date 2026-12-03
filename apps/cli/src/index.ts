@@ -38,7 +38,6 @@ import { workspaceCommand } from './commands/workspace';
 import { agentConfigCommand } from './commands/agent-config';
 import { machineCommand } from './commands/machine';
 import { exportCommand } from './commands/export';
-import { migrateCommand } from './commands/migrate';
 import { getCliPlatformKind } from './lib/cli-platform';
 import { reviewCommand } from './commands/review';
 import { githubCommand } from './commands/github';
@@ -115,7 +114,11 @@ program.addCommand(agentRoleCommand);
 program.addCommand(operationCommand);
 program.addCommand(machineCommand);
 program.addCommand(exportCommand);
-if (getCliPlatformKind() === 'cloud') program.addCommand(migrateCommand);
+// The public desktop build supplies the platform literal at build time.
+if (process.env.LODY_PLATFORM !== 'local' && getCliPlatformKind() === 'cloud') {
+  const { migrateCommand } = await import('./commands/migrate');
+  program.addCommand(migrateCommand);
+}
 program.addCommand(reviewCommand);
 program.addCommand(githubCommand);
 program.addCommand(daemonCommand);

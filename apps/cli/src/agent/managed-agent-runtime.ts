@@ -1339,14 +1339,12 @@ export class ManagedAgentRuntimeManager {
           Readable.toWeb(compressedSource) as ReadableStream<Uint8Array>
         );
         signal.throwIfAborted();
-        await pipeline(
-          Readable.fromWeb(decompressed as NodeReadableStream<Uint8Array>),
-          tar.x({
-            cwd: unpackDir,
-            strip: archive.stripComponents ?? 0,
-          }),
-          { signal }
-        );
+        await tar.x({
+          input: Readable.fromWeb(decompressed as NodeReadableStream<Uint8Array>, { signal }),
+          cwd: unpackDir,
+          strip: archive.stripComponents ?? 0,
+        });
+        signal.throwIfAborted();
       } finally {
         signal.removeEventListener('abort', handleAbort);
         if (!compressedSource.destroyed) {
@@ -1357,14 +1355,12 @@ export class ManagedAgentRuntimeManager {
       return;
     }
 
-    await pipeline(
-      createReadStream(artifactPath),
-      tar.x({
-        cwd: unpackDir,
-        strip: archive.stripComponents ?? 0,
-      }),
-      { signal }
-    );
+    await tar.x({
+      input: createReadStream(artifactPath, { signal }),
+      cwd: unpackDir,
+      strip: archive.stripComponents ?? 0,
+    });
+    signal.throwIfAborted();
   }
 
   private async download(

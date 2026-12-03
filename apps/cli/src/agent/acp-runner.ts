@@ -243,7 +243,6 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
     command,
     args,
     env: options.env,
-    workdir: options.workdir,
   });
 
   // Its own process group on POSIX (a tree rooted at it on Windows), so

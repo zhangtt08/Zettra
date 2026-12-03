@@ -678,10 +678,12 @@ export async function createAgentStudioClient(options: {
     if (config.cliType === 'custom' && !config.customAcp?.command) throw new Error('这个 Agent 缺少 ACP 启动程序');
     return config;
   };
-  const rpc = async (body: LocalSessionControlRequest, timeoutMs?: number) => {
+  const readRpcResponse = async (body: LocalSessionControlRequest, timeoutMs?: number) => {
     const reply = envelopeSchema.parse(await localRequest(options.controlSocketPath, body, timeoutMs));
-    const responses = reply.responses.map((value) => LocalSessionControlResponseSchema.parse(value));
-    const last = responses.at(-1);
+    return reply.responses.map((value) => LocalSessionControlResponseSchema.parse(value)).at(-1);
+  };
+  const rpc = async (body: LocalSessionControlRequest, timeoutMs?: number) => {
+    const last = await readRpcResponse(body, timeoutMs);
     if (!last || !('success' in last) || !last.success) throw new Error(last && 'error' in last ? last.error || '会话操作失败' : '无效的会话响应');
     return last;
   };
@@ -1192,8 +1194,10 @@ export async function createAgentStudioClient(options: {
       const { configId, force } = configSchema.parse(raw);
       const config = providerConfig(configId);
       if (config.magpieGatewayUrl) return { ...(await magpieCatalog(config.magpieGatewayUrl, config.agentType, force === true)), authRequired: false };
-      const result = await rpc({ type: 'machine/acp-capabilities-refresh', machineId, workspaceId, configId: config.id, force: force === true }, 300000);
-      if (result.type !== 'machine/acp-capabilities-refresh_response') throw new Error('无效的 Agent 检测响应');
+      const result = await readRpcResponse({ type: 'machine/acp-capabilities-refresh', machineId, workspaceId, configId: config.id, force: force === true }, 300000);
+      if (result?.type !== 'machine/acp-capabilities-refresh_response') throw new Error('无效的 Agent 检测响应');
+      if (result.authRequired) return { authRequired: true, models: [], modes: [], controls: capabilityControls(undefined) };
+      if (!result.success) throw new Error(result.error || 'Agent 能力读取失败');
       const capabilityRows = readMachineFlockRowsFromFlock(flockHandle.flock, { families: ['acpCapability', 'acpModelCapability'] });
       const saved = getMachineFlockAcpCapabilities(capabilityRows)[getAcpCapabilityCacheKey(config.id)];
       const fresh = result.capability;
@@ -1204,7 +1208,7 @@ export async function createAgentStudioClient(options: {
       // `configOptions` describes the model that was current at probe time; the
       // per-model ladders are the model-independent view the picker needs.
       const controls = capabilityControls(capability);
-      return { authRequired: result.authRequired === true, models: (result.models ?? []).map((model) => ({ ...model, id: model.modelId })), modes: result.modes ?? [], error: result.error, controls };
+      return { authRequired: false, models: (result.models ?? []).map((model) => ({ ...model, id: model.modelId })), modes: result.modes ?? [], error: result.error, controls };
     },
     async list(archived?: boolean) {
       return (await repo.listDoc()).filter((row) => !row.deleted && isSessionDocRoomId(row.docId))

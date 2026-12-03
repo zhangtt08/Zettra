@@ -215,23 +215,38 @@ pub fn task_event(app: &tauri::AppHandle, event: Value) {
     let notice = &event["notice"];
     if !["completed", "failed", "permission"].contains(&notice["kind"].as_str().unwrap_or("")) { return; }
     if notice["title"].as_str().is_none_or(|s| s.chars().count() > 200) || notice["sessionId"].as_str().is_none_or(|s| s.len() > 100) { return; }
-    let state = app.state::<DesktopState>();
-    if !state.reminders.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) { return; }
-    if let Ok(mut current) = state.notice.lock() { *current = Some(notice.clone()); }
+    present_notice(app, notice.clone(), count);
+}
+
+pub(crate) fn notify_update(app: &tauri::AppHandle, version: &str) -> bool {
+    present_notice(app, json!({"kind":"update","title":format!("Zettra v{version} 可用")}), 0)
+}
+
+fn present_notice(app: &tauri::AppHandle, notice: Value, count: u64) -> bool {
+    let Some(state) = app.try_state::<DesktopState>() else { return false; };
+    let is_update = notice["kind"] == "update";
+    if state.quitting.load(Ordering::SeqCst) || !is_update && !state.reminders.load(Ordering::SeqCst) { return false; }
+    let Ok(mut current) = state.notice.lock() else { return false; };
+    if is_update && current.as_ref().is_some_and(|item| item["kind"] != "update")
+        && (state.notice_worker.load(Ordering::SeqCst)
+            || app.get_webview_window("notice").is_some_and(|window| window.is_visible().unwrap_or(false)))
+    { return false; }
+    *current = Some(notice);
     state.notice_generation.fetch_add(1, Ordering::SeqCst);
-    if state.notice_worker.swap(true, Ordering::SeqCst) { return; }
+    drop(current);
+    if state.notice_worker.swap(true, Ordering::SeqCst) { return true; }
     let app = app.clone();
     // WebView2 window creation deadlocks in synchronous commands/event handlers.
     std::thread::spawn(move || {
     let state = app.state::<DesktopState>();
     loop {
     let ticket = state.notice_generation.load(Ordering::SeqCst);
-    if state.quitting.load(Ordering::SeqCst) || !state.reminders.load(Ordering::SeqCst) { state.notice_worker.store(false, Ordering::SeqCst); break; }
     let notice = state.notice.lock().ok().and_then(|value| value.clone());
     let Some(notice) = notice else { state.notice_worker.store(false, Ordering::SeqCst); break; };
+    if state.quitting.load(Ordering::SeqCst) || (notice["kind"] != "update" && !state.reminders.load(Ordering::SeqCst)) { state.notice_worker.store(false, Ordering::SeqCst); break; }
     let window = app.get_webview_window("notice").map(Ok).unwrap_or_else(|| {
         let mut builder = WebviewWindowBuilder::new(&app, "notice", WebviewUrl::App("notice.html".into()))
-            .title("Zettra 任务提醒").inner_size(360.0, 142.0).decorations(false).resizable(false)
+            .title("Zettra 提醒").inner_size(360.0, 142.0).decorations(false).resizable(false)
             .always_on_top(true).skip_taskbar(true).focused(false).visible(false);
         // WebViews sharing one data folder must use matching environment options.
         if let Some(args) = app.config().app.windows.iter().find(|window| window.label == "main").and_then(|window| window.additional_browser_args.as_deref()) {
@@ -258,12 +273,15 @@ pub fn task_event(app: &tauri::AppHandle, event: Value) {
                 }
             }
         });
-    } else { let _ = app.emit_to("main", "desktop:notices", json!({"unread":count,"error":"桌面提醒窗口无法显示，任务结果仍保存在任务提醒中。"})); }
+    } else if notice["kind"] != "update" {
+        let _ = app.emit_to("main", "desktop:notices", json!({"unread":count,"error":"桌面提醒窗口无法显示，任务结果仍保存在任务提醒中。"}));
+    }
     state.notice_worker.store(false, Ordering::SeqCst);
     if state.notice_generation.load(Ordering::SeqCst) != ticket && !state.notice_worker.swap(true, Ordering::SeqCst) { continue; }
     break;
     }
     });
+    true
 }
 
 #[tauri::command]

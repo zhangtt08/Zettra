@@ -144,6 +144,7 @@ export const test = String.raw`
       window.__setHidden(false); await afterTask();
       assert(document.querySelector('#messages').textContent.includes('不可见期间到达的回复'), 'returning presents a reply that arrived while hidden');
 
+      window.AgentStudioSessionState.togglePin('sess-1');
       const list = document.querySelector('#recent-list'), card = list.querySelector('[data-session="sess-1"]');
       let sidebarRemoved = 0;
       const sidebarObserver = new MutationObserver((records) => { sidebarRemoved += records.reduce((n, row) => n + row.removedNodes.length, 0); });

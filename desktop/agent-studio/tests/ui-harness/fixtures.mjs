@@ -155,9 +155,12 @@ export const stub = String.raw`
       return structuredClone(snapshot());
     },
     projectReview: (payload) => {
-      if (payload.action === 'changes') return { git: true, files: [{ file: 'src/synthetic.js', state: ' M' }] };
+      if (payload.action === 'changes') return { git: true, files: [{ file: 'src/synthetic.js', state: ' M' }, { file: 'new-note.txt', state: '??' }] };
       if (payload.action === 'list') return { files: [{ name: '<img src=x onerror=alert(1)>.js', file: 'src/synthetic.js', directory: false }, { name: 'binary.bin', file: 'binary.bin', directory: false }] };
-      if (payload.action === 'diff') return { text: '--- before\n+++ after\n+synthetic change', truncated: false };
+      if (payload.action === 'diff') {
+        const diff = { text: '--- before\n+++ after\n@@ -1 +1 @@\n-old line\n+synthetic change', truncated: false };
+        return window.__holdProjectDiff ? new Promise((resolve) => { window.__releaseProjectDiff = () => resolve(diff); }) : diff;
+      }
       return payload.file === 'binary.bin' ? { binary: true, reason: '二进制文件，仅显示信息', size: 4 } : { text: '<script>window.__fileXss=true</script>\nsynthetic file content', size: 64 };
     },
     parallel: (payload) => {
@@ -372,12 +375,14 @@ export const stub = String.raw`
         if (window.__failBackup) throw new Error('SYNTHETIC_BACKUP_FAILURE <img src=x onerror=alert(1)>');
         if (window.__holdBackup) await new Promise(resolve=>{window.__releaseBackup=resolve;});
         if (safe.action === 'inspect' && safe.migrate) return { files: 12, bytes: 4096, archiveSha256: 'b'.repeat(64), restoreCompatible: true, sameProfile: false, sameRuntime: true, externalProjects: ['C:/old/project'] };
+        if (safe.action === 'inspect' && window.__unsupportedBackup) return {files:12,bytes:4096,archiveSha256:'b'.repeat(64),restoreCompatible:false,sameProfile:true,sameRuntime:true,activationAllowed:false};
         if(safe.action==='prepare') return {copyId:'agent-studio-archive-ABC123',restorationId:'11111111-1111-4111-8111-111111111111',file:safe.source,files:12,bytes:4096,archiveSha256:'b'.repeat(64),sameProfile:true,sameRuntime:true,stagedProfile:'C:/synthetic/prepared/'+'中文目录/'.repeat(24)+'<img src=x onerror=alert(1)>',state:'session-controls-retired',executionPreparationComplete:false,activationAllowed:false,review:{verified:true,executionAllowed:false,sessions:3,pendingInputs:2,queuedInputs:1,goals:1,pausedWorkflows:2,unresolvedReferences:1,pausedSchedules:1,retiredOperations:1,...(window.__malformedPrepare?{pendingInputs:'not-a-count'}:{})}};
         return {file:safe.destination,sha256:'b'.repeat(64),archiveSha256:'b'.repeat(64),files:12,bytes:4096,sameProfile:true,sameRuntime:true,activationAllowed:false,...(safe.action==='stage'?{stagedProfile:'C:/synthetic/stage/<img src=x onerror=alert(1)>',state:'verified-not-active'}:{})};
       }
       if (command === 'desktop_action') {
         if (args.action === 'visibility') return { visible: !window.__hiddenNative };
         if (args.action === 'openMagpieProviders') { window.__magpieOpened = args.payload; return null; }
+        if (args.action === 'openLicenses') { (window.__openedLicenseFolders ||= []).push(args.payload); return null; }
         if (args.action === 'setPreferences') Object.assign(desktopPreferences, args.payload);
         if (args.action === 'exit') window.__desktopExited = true;
         return { ...desktopPreferences };
@@ -385,7 +390,8 @@ export const stub = String.raw`
       if (command === 'update_action') {
         const settings = window.__updateSettings ||= { endpoint: 'https://releases.example.test/latest.json', automatic: true, currentVersion: '1.13.31' };
         if (args.action === 'configure') Object.assign(settings, args.payload);
-        if (args.action === 'check') settings.available = { version: '1.13.32', notes: '<img src=x> release notes' };
+        if (args.action === 'check') settings.available = { version: '1.13.32', notes: '<img src=x> release notes', installable: true, releasePage: false };
+        if (args.action === 'openRelease') window.__updateRelease = args;
         if (args.action === 'install') window.__updateInstall = args;
         return structuredClone(settings);
       }
@@ -461,6 +467,12 @@ export const test = String.raw`
     window.__holdBackup=false;window.__releaseBackup();await waitFor(()=>document.querySelector('#backup-result').textContent.includes('备份已完成'),'backup success is displayed');
     assert(window.__backupCalls[0].destination==='C:/synthetic/studio.asbackup'&&!('source' in window.__backupCalls[0])&&window.__backupCalls[0].hasPassword,'create submits only a destination and the supplied password to the dedicated native command');
     assert(document.querySelector('.backup-summary').textContent.includes('12 个文件'),'backup confirmation displays file inventory and checksum');
+    window.__unsupportedBackup=true;
+    backupSubmit('inspect');
+    await waitFor(()=>document.querySelector('#backup-result').textContent.includes('暂不支持此资料格式'),'an intact backup with incompatible data is called out before preparing a copy');
+    assert(document.querySelector('.backup-summary').textContent.includes('资料格式暂不支持恢复') &&
+      !document.querySelector('#backup-activation'),'a matching runtime cannot show an incompatible backup as ready to activate');
+    window.__unsupportedBackup=false;
     backupSubmit('inspect');await waitFor(()=>document.querySelector('#backup-result').textContent.includes('归档验证通过'),'archive inspection shows its own confirmation');
     assert(window.__backupCalls.at(-1).source==='C:/synthetic/studio.asbackup'&&!('destination' in window.__backupCalls.at(-1)),'inspection submits a source without a destination');
     assert(document.querySelector('#profile-backup-form [value="prepare"]')?.textContent.includes('准备恢复副本'),'backup settings offers preparation of a separate paused copy');
@@ -573,6 +585,14 @@ export const test = String.raw`
     document.querySelector('#window-close').click();
     assert(window.__calls.filter((entry) => entry.window).map((entry) => entry.window).join(',') === 'toggleMaximize,toggleMaximize,minimize,close', 'integrated controls invoke only their native window actions');
     assert(document.querySelector('.brand').getBoundingClientRect().top >= document.querySelector('.window-titlebar').getBoundingClientRect().bottom, 'the drag region clears sidebar controls at compact window sizes');
+    const historySearchToggle = document.querySelector('#recent-search-toggle');
+    historySearchToggle.click();
+    assert(document.activeElement.id === 'recent-search' && historySearchToggle.ariaExpanded === 'true',
+      'history search opens from a single control and focuses the input');
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert(historySearchToggle.ariaExpanded === 'false' && document.activeElement === historySearchToggle && document.querySelector('#recent-tools').hidden,
+      'Escape closes history search and returns focus to its trigger');
+    historySearchToggle.click();
     const sidebar=document.querySelector('.sidebar'),navigation=document.querySelector('.navigation'),historyTools=document.querySelector('.workspace-tools'),sidebarBottom=document.querySelector('.sidebar-bottom');
     assert(sidebarBottom.getBoundingClientRect().bottom<=sidebar.getBoundingClientRect().bottom&&historyTools.getBoundingClientRect().bottom<=sidebarBottom.getBoundingClientRect().top,'short-window sidebar search and bottom controls stay inside the window without overlapping');
     assert(['#recent-search', '#refresh-sessions'].every(selector => {
@@ -588,7 +608,7 @@ export const test = String.raw`
       "Agent controls are exposed through the toolbar while their state fields stay hidden");
     assert(document.querySelectorAll("#effort-select option").length === 3, "the effort ladder follows the selected model and preserves Agent defaults");
     assert(document.querySelectorAll("#thinking-controls [data-setting]").length === 2, "fast and independent plan toggles are offered");
-    assert(document.querySelectorAll("#mode-select option").length === 3, "permission choices come from the agent with a default option");
+    assert(document.querySelectorAll("#home-mode-picker option").length === 3, "permission choices come from the agent with a default option");
     assert(!homePermission.disabled && homePermission.options.length === 3 &&
       Math.abs(permissionPicker.getBoundingClientRect().width - permissionWidth) <= 1,
       'capability discovery enables the permission picker without changing its width');
@@ -611,6 +631,18 @@ export const test = String.raw`
     document.querySelector("#sidebar-toggle").click();
     assert(document.querySelector(".sidebar").getBoundingClientRect().width < sidebarWidth && document.querySelector("#sidebar-toggle").getAttribute("aria-expanded") === "false", "collapsing the sidebar gives space back to the workspace");
     document.querySelector("#sidebar-toggle").click();
+    const settingsButton = document.querySelector('#runtime-open');
+    settingsButton.focus();
+    settingsButton.click();
+    const settingsModal = document.querySelector('#runtime-dialog');
+    assert(settingsModal.matches('dialog:modal') && document.activeElement.matches('[data-settings-tab="general"]') &&
+      settingsModal.querySelectorAll('[data-settings-tab]').length === 4 && !settingsModal.querySelector('.settings-heading'),
+      'settings opens one modal with four categories in a single header');
+    const modalPrompt = document.querySelector('#prompt');
+    modalPrompt.focus();
+    assert(settingsModal.contains(document.activeElement), 'keyboard focus remains inside settings while the background is inert');
+    settingsModal.dispatchEvent(new Event('cancel', { cancelable: true }));
+    assert(settingsModal.hidden && !settingsModal.open && document.activeElement === settingsButton, 'cancel dismisses settings and restores the invoking control');
     window.AgentStudioRuntime.open();
     const themeRadio=value=>document.querySelector('#pref-theme input[value="'+value+'"]');
     themeRadio('light').click();
@@ -621,32 +653,52 @@ export const test = String.raw`
     themeRadio('system').click();
     assert(document.documentElement.dataset.theme===(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')&&localStorage.getItem('agent-studio-theme')==='system', 'system appearance saves the mode and uses the current system color scheme');
     themeRadio('light').click();window.AgentStudioRuntime.close();
+    const sessionState = window.AgentStudioSessionState;
+    sessionState.togglePin('sess-2');
+    sessionState.toggleFavorite('sess-2');
+    assert(document.querySelector('.history-group').getAttribute('aria-label') === '置顶' &&
+      document.querySelectorAll('[data-session="sess-2"]').length === 1 &&
+      document.querySelector('#history-recent [data-session="sess-1"]') && !document.querySelector('#history-favorites'),
+      'a pinned and favorite session appears once above regular history without date headers');
     const historyHeading = document.querySelector(".history-heading");
     historyHeading.click();
-    assert(historyHeading.nextElementSibling.hidden, "a history date group can collapse");
+    assert(historyHeading.nextElementSibling.hidden, "pinned conversations can collapse");
     historyHeading.click();
+    sessionState.togglePin('sess-2');
+    assert(document.querySelector('#history-favorites [data-session="sess-2"]'), 'removing a pin returns a starred conversation to Favorites');
+    sessionState.toggleFavorite('sess-2');
     const workspaceTrigger = document.querySelector(".workbench-project .picker-trigger");
+    assert(workspaceTrigger.closest('.composer-toolbar') && !document.querySelector('.brand[href]'),
+      'the workspace is available beside send and the app mark does not duplicate New Chat');
     workspaceTrigger.click();
     document.querySelector(".workbench-project [data-value='p-1']").click();
     assert(document.querySelector("#project-picker").value === "p-1" && workspaceTrigger.textContent.includes("项目甲"),
-      "choosing a workspace from the header updates the next conversation project");
+      "choosing a workspace beside send updates the next conversation project");
     workspaceTrigger.click();
     document.querySelector(".workbench-project [data-value='']").click();
     document.querySelector("#prompt").value = "";
     document.querySelector("#prompt").dispatchEvent(new Event("input"));
     assert(document.querySelector("#effort-select").options.length > 1, "the effort picker uses the real Agent controls");
-    // The DSH cascade on the model pill drives the same real effort setting.
     const modelTrigger = document.querySelector(".model-pill .picker-trigger");
     modelTrigger.click();
-    assert(document.querySelector(".picker-menu-cascade") && modelTrigger.getAttribute("aria-expanded") === "true", "the model button opens one DSH cascade");
+    const modelMenu = document.querySelector(".picker-menu-model");
+    const modelBounds = modelMenu.getBoundingClientRect();
+    assert(modelMenu.querySelectorAll(".picker-menu-item").length === 2 && modelTrigger.getAttribute("aria-expanded") === "true" &&
+      modelBounds.left >= 0 && modelBounds.right <= document.documentElement.clientWidth, "one click shows the model choices inside the window");
     document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
-    assert(document.activeElement.dataset.menuTarget === "effort-select", "arrow keys move through the model and effort actions");
+    assert(document.activeElement.dataset.value === "gpt-6.1-sol", "arrow keys move from search to the first model");
     assert([...document.querySelectorAll(".composer-pickers select")].every((select) => getComputedStyle(select).display === "none" &&
       !select.labels.length && !select.closest("button")), "all composer selects are hidden state with no second native popup or tab stop");
-    [...document.querySelectorAll(".picker-menu-cascade .picker-menu-row")].at(-1).click();
+    document.querySelector("[data-picker-agent]").click();
+    assert(document.querySelectorAll(".picker-menu").length === 1 &&
+      document.querySelector(".picker-menu-agents [data-value='cfg-1']")?.getAttribute("aria-selected") === "true",
+      "the same popup switches from model choices to the active Agent");
+    document.querySelector(".picker-menu-back").click();
+    assert(document.activeElement === document.querySelector("[data-picker-agent]"), "returning from Agent selection restores its menu focus");
+    document.querySelector("[data-picker-reasoning]").click();
     const effortItems = [...document.querySelectorAll(".picker-menu .picker-menu-item")];
     document.querySelector(".picker-menu-back").click();
-    assert(document.querySelectorAll(".picker-menu").length === 1 && document.activeElement.dataset.menuTarget === "effort-select",
+    assert(document.querySelectorAll(".picker-menu").length === 1 && document.activeElement === document.querySelector("[data-picker-reasoning]"),
       "back replaces the current popup and restores focus to the originating action");
     document.activeElement.click();
     const currentEffortItems = [...document.querySelectorAll(".picker-menu .picker-menu-item")];
@@ -678,7 +730,6 @@ export const test = String.raw`
     selectTop("cfg-1");
     const refreshBefore = calls().filter((entry) => entry.action === "chatRefresh").length;
     document.querySelector(".model-pill").click();
-    document.querySelector(".picker-menu-cascade .picker-menu-row").click();
     const searchModels = document.querySelector(".picker-menu-search");
     searchModels.value = "no match";
     searchModels.dispatchEvent(new Event("input"));
@@ -725,8 +776,10 @@ export const test = String.raw`
     } finally { Date.now = realNow; window.__hiddenNative = false; }
     assert(lastCall("chatRefresh").payload.force === true && !refreshedPicker.querySelector('[value="plain"]'), "automatic refresh removes retired models and falls back to the new Agent default");
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    const logo = document.querySelector('#home-view .hero-logo');
-    assert(logo?.complete && logo.naturalWidth > 0 && logo.getBoundingClientRect().width >= 50, 'the original Zettra mark is visible in the main start view');
+    const logo = document.querySelector('.sidebar .brand-mark img');
+    assert(logo?.complete && logo.naturalWidth > 0 && logo.getBoundingClientRect().width > 0 &&
+      !document.querySelector('#home-view img') && document.querySelector('#home-view h1').textContent === '新对话',
+      'the original Zettra mark stays in navigation while the home heading introduces the task');
     assert(permissionPicker.closest('.composer-toolbar') && permissionPicker.getBoundingClientRect().height > 0,
       'the new conversation permissions are reachable alongside the other composer settings');
     const draftField = document.querySelector('#prompt');
@@ -736,25 +789,55 @@ export const test = String.raw`
     await waitFor(() => sendColor() !== emptySendColor, 'send becomes visually prominent once a draft is present');
     draftField.value = '';
     const composerRect=document.querySelector('#composer-form').getBoundingClientRect(),welcomeRect=document.querySelector('.welcome').getBoundingClientRect(),sendRect=document.querySelector('#action-button').getBoundingClientRect();
-    assert(welcomeRect.bottom+24<=composerRect.top&&sendRect.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth, 'the focused welcome and composer keep breathing room without overlap or horizontal overflow '+JSON.stringify({welcome:welcomeRect.toJSON(),composer:composerRect.toJSON(),send:sendRect.toJSON(),width:innerWidth,height:innerHeight,scrollWidth:document.documentElement.scrollWidth}));
+    assert(welcomeRect.bottom+16<=composerRect.top&&sendRect.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth, 'the focused welcome and composer keep breathing room without overlap or horizontal overflow '+JSON.stringify({welcome:welcomeRect.toJSON(),composer:composerRect.toJSON(),send:sendRect.toJSON(),width:innerWidth,height:innerHeight,scrollWidth:document.documentElement.scrollWidth}));
     assert(document.querySelector('.sidebar-history').getBoundingClientRect().height>=200, 'removing secondary navigation gives recent conversations a usable pane');
 
     document.querySelector('[data-session="sess-1"]').click();
     await waitFor(() => document.querySelectorAll("#messages .message").length >= 2, "history renders");
-    assert(permissionPicker.getBoundingClientRect().height === 0, 'opening a saved conversation hides the new conversation permission picker');
+    assert(permissionPicker.getBoundingClientRect().height > 0 && !homePermission.disabled,
+      'opening a saved conversation keeps the same permission picker available');
     const chatComposer = document.querySelector('#composer-form').getBoundingClientRect();
     const chatViewport = document.querySelector('#conversation-view');
     const chatScrollbar = chatViewport.offsetWidth - chatViewport.clientWidth;
-    assert(['.conversation-heading', '#messages'].every(selector => {
-      const bounds = document.querySelector(selector).getBoundingClientRect();
-      return Math.abs(bounds.left - chatComposer.left) <= 1 && Math.abs(bounds.right + chatScrollbar - chatComposer.right) <= 1;
-    }), 'conversation heading and messages align with the composer');
+    const headingBounds = document.querySelector('.conversation-heading').getBoundingClientRect();
+    const messageBounds = document.querySelector('#messages').getBoundingClientRect();
+    assert(Math.abs(headingBounds.left - chatComposer.left) <= 1 && Math.abs(headingBounds.right - chatComposer.right) <= 1 &&
+      Math.abs(messageBounds.left - chatComposer.left) <= 1 && Math.abs(messageBounds.right + chatScrollbar - chatComposer.right) <= 1 &&
+      headingBounds.bottom <= chatViewport.getBoundingClientRect().top,
+      'conversation heading shares the composer column and stays outside the scrolling messages');
     assert(document.querySelector("#messages").textContent.includes("这是上次的回复"), "history shows the last reply");
-    const searchToggle = document.querySelector("#conversation-search-toggle");
+    assert(workspaceTrigger.closest('.composer-toolbar') && document.querySelectorAll('#project-picker').length === 1,
+      'the same workspace stays beside send on the conversation view');
+    const toolbar = document.querySelector('.composer-toolbar');
+    assert([...toolbar.querySelectorAll('.picker-trigger, #commands-open, #action-button')].every((control) => {
+      const bounds = control.getBoundingClientRect();
+      const row = toolbar.getBoundingClientRect();
+      return bounds.left >= row.left && bounds.right <= row.right && bounds.height >= 28;
+    }), 'workspace, permission, model and send controls fit on the same compact row');
+    const latestButton = document.querySelector('#conversation-latest');
+    const messages = document.querySelector('#messages');
+    messages.style.minHeight = '1100px';
+    chatViewport.scrollTop = chatViewport.scrollHeight;
+    await waitFor(() => latestButton.hidden, 'the latest-message affordance stays hidden at the bottom');
+    chatViewport.scrollTop = 0;
+    await waitFor(() => !latestButton.hidden, 'scrolling back reveals the latest-message affordance');
+    assert(latestButton.getBoundingClientRect().bottom <= chatComposer.top, 'latest-message navigation does not cover composer controls');
+    latestButton.click();
+    assert(latestButton.hidden && chatViewport.scrollHeight - chatViewport.clientHeight - chatViewport.scrollTop < 2 &&
+      document.activeElement.id === 'prompt', 'returning to the latest message restores the bottom and composer focus');
+    messages.style.minHeight = '';
+    const conversationMenu = document.querySelector("#conversation-more");
+    const conversationActions = () => [...document.querySelectorAll('.row-menu [role="menuitem"]')];
+    const chooseConversationAction = (text) => {
+      conversationMenu.click();
+      const action = conversationActions().find((item) => item.textContent.includes(text));
+      assert(action, 'the conversation menu includes ' + text);
+      action.click();
+    };
     const conversationSearch = document.querySelector("#conversation-search");
     const readsBeforeSearch = calls().filter((row) => row.action === "chatRead").length;
-    searchToggle.click();
-    assert(document.activeElement === conversationSearch && searchToggle.getAttribute("aria-expanded") === "true", "conversation search opens with focus in the search field");
+    chooseConversationAction("在对话中查找");
+    assert(document.activeElement === conversationSearch && conversationMenu.getAttribute("aria-expanded") === "false", "search closes the menu and focuses the search field");
     conversationSearch.value = "上次";
     conversationSearch.dispatchEvent(new Event("input", { bubbles: true }));
     assert(document.querySelector("#conversation-search-status").textContent === "1 / 2" &&
@@ -763,7 +846,40 @@ export const test = String.raw`
     assert(document.querySelector(".search-match").dataset.searchTurn === "assistant-old" &&
       calls().filter((row) => row.action === "chatRead").length === readsBeforeSearch, "search moves between matches without an extra engine read");
     conversationSearch.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    assert(document.activeElement === searchToggle && !document.querySelector(".search-match"), "closing search clears its match and restores focus");
+    assert(document.activeElement === conversationMenu && !document.querySelector(".search-match"), "closing search clears its match and restores focus");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+    assert(document.activeElement === conversationSearch, "Ctrl+F opens search without first opening the conversation menu");
+    document.querySelector('#conversation-search-close').click();
+    conversationMenu.click();
+    const menuBounds = document.querySelector('.row-menu').getBoundingClientRect();
+    assert(conversationMenu.getAttribute('aria-expanded') === 'true' && document.activeElement === conversationActions()[0] &&
+      conversationActions().length === 5 && conversationActions().some((item) => item.textContent.includes('归档会话')) &&
+      menuBounds.left >= 0 && menuBounds.right <= innerWidth && menuBounds.bottom <= innerHeight,
+      'the unified menu contains history actions, focuses the first item and fits the window');
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert(document.activeElement === conversationMenu && conversationMenu.getAttribute('aria-expanded') === 'false', 'Esc closes the unified menu and returns focus');
+    chooseConversationAction('文件与差异');
+    const projectReview = document.querySelector('#project-review');
+    await waitFor(() => projectReview.open && projectReview.querySelector('[data-review-changes][aria-pressed="true"]') &&
+      projectReview.querySelector('[data-review-file="src/synthetic.js"]'), 'the conversation menu opens its registered project in changes mode');
+    assert(lastCall('projectReview').payload.projectId === 'p-1' && projectReview.querySelector('[data-review-copy]').hidden,
+      'project review uses the conversation binding and hides file actions until selection');
+    projectReview.querySelector('[data-review-file="src/synthetic.js"]').click();
+    await waitFor(() => projectReview.querySelector('.review-diff-add')?.textContent.includes('+synthetic change'), 'modified files open a highlighted diff without opening full content first');
+    assert(projectReview.querySelector('[data-review-file="src/synthetic.js"][aria-current="true"]') &&
+      projectReview.querySelector('.review-diff-remove').textContent.includes('-old line'), 'review identifies the selected file and preserves both sides of its diff');
+    window.__holdProjectDiff = true;
+    projectReview.querySelector('[data-review-diff]').click();
+    await waitFor(() => window.__releaseProjectDiff, 'a pending diff can be interrupted by another file choice');
+    projectReview.querySelector('[data-review-file="new-note.txt"]').click();
+    await waitFor(() => projectReview.querySelector('#review-content').textContent.includes('synthetic file content'), 'untracked files open content directly');
+    window.__holdProjectDiff = false;
+    window.__releaseProjectDiff();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(projectReview.querySelector('#review-filename').textContent === 'new-note.txt' &&
+      !projectReview.querySelector('.review-diff-add'), 'a late diff cannot overwrite the newly selected file');
+    projectReview.querySelector('[data-review-close]').click();
+    assert(document.activeElement === conversationMenu && !projectReview.open, 'closing project review restores focus to the conversation menu');
     const archivedTools = document.querySelector('[data-tool-turn="assistant-old"]');
     assert(!archivedTools.open && archivedTools.querySelectorAll('li').length === 2 && archivedTools.querySelector('summary').textContent.includes('1 项失败'), 'history groups completed tool records and shows a failure in the collapsed summary');
     archivedTools.querySelector('summary').click();
@@ -775,7 +891,7 @@ export const test = String.raw`
     assert(document.querySelector("#project-picker").value === "p-1", "opening history restores its registered project");
     assert(document.querySelector("#project-picker").disabled && workspaceTrigger.disabled &&
       workspaceTrigger.textContent.includes("项目甲"), "an existing session shows its assigned workspace without changing it");
-    const chatReference = document.querySelector('[data-chat-project-context="turn-old"]'); assert(chatReference, 'ordinary historical messages expose their frozen project version');
+    const chatReference = document.querySelector('[data-chat-project-context="turn-old"]'); assert(chatReference?.closest('.message.user .message-time'), 'historical messages expose their frozen project version with the user message');
     chatReference.click(); const chatReferenceDialog = document.querySelector('#project-context-dialog');
     assert(chatReferenceDialog.open && chatReferenceDialog.textContent.includes('HISTORICAL_CHAT_CONTEXT') && !chatReferenceDialog.querySelector('textarea') && !chatReferenceDialog.querySelector('img'), 'historical project references are read-only escaped snapshots');
     chatReferenceDialog.querySelector('[data-project-context-close]').click();
@@ -792,9 +908,10 @@ export const test = String.raw`
     const plan = document.querySelector('[data-setting="plan_mode"]');
     plan.checked = true;
     plan.dispatchEvent(new Event("change", { bubbles: true }));
-    const mode = document.querySelector("#mode-select");
-    mode.value = "default";
-    mode.dispatchEvent(new Event("change", { bubbles: true }));
+    const permission = document.querySelector(".composer-permission .picker-trigger");
+    assert(permission.getBoundingClientRect().width > 0, "permission remains available in the composer for an existing conversation");
+    permission.click();
+    document.querySelector('.composer-permission [data-value="default"]').click();
     const prompt = document.querySelector("#prompt");
     window.__holdList = true;
     prompt.value = "新问题";
@@ -884,17 +1001,26 @@ export const test = String.raw`
     const before = calls().filter((entry) => entry.action === "chatSend").length;
     prompt.value = "会失败的一条";
     document.querySelector("#composer-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await waitFor(() => document.querySelector(".error-note") && document.querySelector(".error-note").textContent.includes("不要重复发送"), "an unknown send result explains what to do");
+    await waitFor(() => document.querySelector("[data-check-receipt]:not(:disabled)") && document.querySelector(".receipt-note").textContent.includes("不要重复发送"), "an unknown send result explains what to do");
     await sleep(1200);
     assert(calls().filter((entry) => entry.action === "chatSend").length === before + 1, "an unknown send result is never retried automatically");
     window.__failSend = false;
 
-    document.querySelector("#runtime-open").click();
-    await waitFor(() => document.querySelector('#update-settings input[name="automatic"]:enabled'), 'general settings load the update controls');
+    assert(document.querySelector('#update-open').hidden, 'the update shortcut starts hidden');
+    const savedUpdateSource = window.__updateSettings.endpoint;
+    window.__updateSettings.available = { version: '1.14.0', notes: '<img src=x> GitHub notes', installable: false, releasePage: true };
+    window.__emitDesktop('zettra:update', structuredClone(window.__updateSettings));
+    await waitFor(() => !document.querySelector('#update-open').hidden, 'a background update reaches the sidebar');
+    assert(document.querySelector('#update-open').textContent.includes('1.14.0'), 'the sidebar names the new release');
+    window.__emitDesktop('desktop:open-notice', { kind:'update' });
+    await waitFor(() => document.querySelector('#update-settings input[name="automatic"]:enabled'), 'a desktop update notification opens software update settings');
+    assert(!document.querySelector('[data-update-action="install"]') && document.querySelector('#update-settings').textContent.includes('<img src=x> GitHub notes'), 'release-only updates show escaped notes and no install action');
+    document.querySelector('[data-update-action="openRelease"]').click();
+    await waitFor(() => window.__updateRelease?.payload === null, 'opening GitHub uses the native release identity');
+    await waitFor(() => document.querySelector('#update-settings input[name="automatic"]:enabled'), 'update settings remain usable after opening a release');
     document.querySelector('#update-settings [name="automatic"]').click();
-    document.querySelector('#update-settings-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await waitFor(() => !document.querySelector('[data-update-action="check"]').disabled, 'saving updates enables checking the configured source');
-    assert(typeof window.__updateSettings.automatic === 'boolean', 'the automatic check preference reaches the updater');
+    await waitFor(() => window.__updateSettings.automatic === false && !document.querySelector('[data-update-action="check"]').disabled, 'the automatic check switch saves immediately and leaves manual checking enabled');
+    assert(window.__updateSettings.endpoint === savedUpdateSource, 'toggling automatic checks preserves the configured signed feed');
     document.querySelector('[data-update-action="check"]').click();
     await waitFor(() => document.querySelector('[data-update-action="install"]'), 'checking exposes the available version');
     // notes 文本经 escape 渲染（探针已验证 textContent 转义）；断言收敛到文本出现。
@@ -913,9 +1039,13 @@ export const test = String.raw`
     const callout = document.querySelector(".engine-callout").textContent;
     assert(callout.includes("连接中断") && /ZT-\d+/.test(callout) && !/lody|ENOENT/i.test(callout), "the home error identifies the incident without exposing the transport");
     const support = document.querySelector("#settings-support");
-    assert(support && !support.open && !document.querySelector("#runtime-dialog").innerText.includes("Lody"), "upstream attribution stays in the collapsed support section");
+    assert(support && !support.open && !/lody/i.test(document.querySelector("#runtime-dialog").innerText), "ordinary settings use product branding");
     support.querySelector("summary").click();
-    assert(support.open && support.innerText.includes("Lody") && support.innerText.includes("CONNECTION_LOST"), "expanded support preserves attribution and the diagnostic code");
+    assert(support.open && support.innerText.includes("后台服务") && /ZT-\d+.*CONNECTION_LOST/.test(support.innerText) &&
+      !/lody|ECONNREFUSED/i.test(support.innerText), "expanded diagnostics retain the reference and error code with a neutral service label");
+    support.querySelector('[data-license-folder="notices"]').click();
+    support.querySelector('[data-license-folder="runtime"]').click();
+    await waitFor(() => window.__openedLicenseFolders?.join(",") === "notices,runtime", "both open-source license folders remain available from settings");
     window.__failStart = false;
     const beforeRetry = calls().length;
     await window.AgentStudioRuntime.start();
@@ -924,7 +1054,13 @@ export const test = String.raw`
     document.querySelector('[data-settings-tab="agents"]').click();
     document.querySelector('[data-settings-tab="agents"]').click();
     await waitFor(() => !document.querySelector('[data-settings-refresh]').disabled, "the settings page reads model sources");
-    assert(document.querySelector("#runtime-dialog").tagName === "SECTION" && (() => { const panel = document.querySelector(".settings-panel").getBoundingClientRect(), page = document.querySelector("#runtime-dialog").getBoundingClientRect(); return page.width >= document.documentElement.clientWidth - 1 && page.height >= document.documentElement.clientHeight - 1 && panel.width <= document.documentElement.clientWidth - 40 && panel.height <= window.innerHeight && Math.abs(panel.left + panel.width / 2 - (page.left + page.width / 2)) < 2 && Math.abs(panel.top + panel.height / 2 - (page.top + page.height / 2)) < 2; })(), "settings float as a centered modal above the whole window");
+    await waitFor(() => {
+      const dialog = document.querySelector('#runtime-dialog');
+      const panel = dialog.getBoundingClientRect();
+      return dialog.matches('dialog:modal') && panel.width <= innerWidth - 40 && panel.height < innerHeight &&
+        Math.abs(panel.left + panel.width / 2 - innerWidth / 2) < 2 &&
+        Math.abs(panel.top + panel.height / 2 - innerHeight / 2) < 2;
+    }, 'settings stays centered in a native modal layer');
     assert(!document.querySelector("#top-agent-picker") && !document.querySelector("#engine-badge") && !document.querySelector(".composer-caption"), "the duplicate picker and persistent microcopy are removed");
     assert(document.querySelector(".settings-source-list").textContent.includes("未在 Magpie 中配置"), "unconfigured Codex gateway models are not presented as configured models");
     assert(!window.__magpieOpened, "viewing model sources does not launch the Magpie manager");
@@ -1011,7 +1147,10 @@ export const test = String.raw`
     window.AgentStudioRuntime.close();
     document.querySelector('[data-session="sess-1"]').click();
     await waitFor(() => document.querySelector('#conversation-title').textContent === '新问题' && document.querySelector('#action-button').dataset.mode === 'send', 'a settled conversation allows inline Agent selection');
-    assert(!document.querySelector('#handoff-open').hidden && !document.querySelector('#handoff-dialog').open, 'a settled conversation exposes a separate optional handoff');
+    conversationMenu.click();
+    assert(conversationActions().some((item) => item.textContent.includes('交接给另一位 Agent')) &&
+      !document.querySelector('#handoff-dialog').open, 'a settled conversation offers optional handoff in the conversation menu');
+    conversationMenu.click();
     const beforeSwitchSends = calls().filter((row) => row.action === 'chatSend').length;
     const beforeSwitchUsers = document.querySelectorAll('#messages .message.user').length;
     const beforeSwitchToast = document.querySelector('#toast').textContent;
@@ -1023,7 +1162,8 @@ export const test = String.raw`
     assert(prompt.value === '从当前项目继续' && document.querySelector('#project-picker').value === 'p-1', 'inline selection keeps the draft and original project');
     assert(calls().filter((row) => row.action === 'chatSend').length === beforeSwitchSends && !lastCall('chatHandoff'), 'selection alone starts no model turn and requires no manual summary');
     const taskDialog = document.querySelector('#task-context-dialog');
-    document.querySelector('#task-context-open').click();
+    document.querySelector('#commands-open').click();
+    document.querySelector('#command-menu [data-compose-action="notes"]').click();
     await waitFor(() => taskDialog.open && !document.querySelector('#task-context-save').disabled, 'task agreements can open in the active conversation');
     document.querySelector('#task-context-preview summary').click();
     await waitFor(() => document.querySelector('#task-context-excerpts').textContent.includes('上次已核对'), 'handoff preview reads selected historical excerpts');
@@ -1051,7 +1191,7 @@ export const test = String.raw`
     await waitFor(() => document.querySelector('#action-button').dataset.mode === 'send', 'the switched-back Agent settles');
     prompt.value = '交接期间保留草稿';
     const handoff = document.querySelector('#handoff-form');
-    document.querySelector('#handoff-open').click();
+    chooseConversationAction('交接给另一位 Agent');
     await waitFor(() => handoff.elements.configId.options.length > 1, 'handoff reads the latest conversation before presenting targets');
     assert(!lastCall('chatHandoff') && ![...handoff.elements.configId.options].some((option) => option.value === 'cfg-1'), 'opening the handoff sends no request and excludes the current Agent');
     assert(handoff.elements.context.value.includes('synthetic-verified') && !handoff.elements.context.readOnly, 'the engine-sourced handoff suggestion is editable before explicit confirmation');
@@ -1068,7 +1208,7 @@ export const test = String.raw`
     assert(confirmedHandoff.sessionId === 'sess-1' && confirmedHandoff.expectedLastTurnId && confirmedHandoff.context === '已确认的交接摘要', 'confirmation binds the reviewed text and exact source history');
     assert(document.querySelector('#handoff-fields').disabled && prompt.value === '交接期间保留草稿', 'pending handoff protects the confirmed summary and preserves the composer draft');
     document.querySelector('#handoff-close').click();
-    document.querySelector('#handoff-open').click();
+    chooseConversationAction('继续交接');
     await waitFor(() => !document.querySelector('#handoff-submit').disabled && document.querySelector('#handoff-submit').textContent === '继续交接', 'reopening reads the persisted continuation');
     handoff.requestSubmit();
     await waitFor(() => !document.querySelector('#handoff-dialog').open && inlineAgent.value === 'cfg-2', 'handoff resumes in the original conversation with the target Agent');
@@ -1102,9 +1242,13 @@ export const test = String.raw`
     window.AgentStudioRuntime.close();
     const agentMenuPill = document.querySelector('.picker-select:has(> #agent-picker)');
     const agentMenuTrigger = agentMenuPill.querySelector('.picker-trigger');
+    const showAgentChoices = () => {
+      agentMenuTrigger.click();
+      agentMenuPill.querySelector('[data-picker-agent]').click();
+    };
     const dshFamily = () => agentMenuPill.querySelector('.picker-menu [data-connections="DeepSeek Harness"]');
     await waitFor(() => agentMenuPill.querySelector('option[value="cfg-native-dsh"]'), "the native connection enters the refreshed catalog");
-    agentMenuTrigger.click();
+    showAgentChoices();
     assert(!agentMenuPill.querySelector('option[value="cfg-magpie-dsh"]') && !dshFamily() &&
       agentMenuPill.querySelector('.picker-menu-item[data-value="cfg-native-dsh"] .picker-menu-item-label')?.textContent === 'DeepSeek Harness',
       'an empty but configured Magpie leaves one direct native Agent option');
@@ -1122,7 +1266,7 @@ export const test = String.raw`
       'native and gateway connections with the same Agent name remain independently selectable');
     choose('cfg-1');
     assert([...document.querySelectorAll('#model-picker option')].every((row) => row.value.startsWith('gpt-')), "native Codex keeps its native model list");
-    agentMenuTrigger.click();
+    showAgentChoices();
     assert(dshFamily() && [...agentMenuPill.querySelectorAll('.picker-menu-item-label')].filter(row => row.textContent.includes('DeepSeek Harness')).length === 1,
       'equal model catalogs share one visible Agent row');
     dshFamily().click();
@@ -1134,18 +1278,18 @@ export const test = String.raw`
     dshFamily().click();
     agentMenuPill.querySelector('.picker-menu-item[data-value="cfg-native-dsh"]').click();
     await waitFor(() => document.querySelector('#home-mode-picker option[value="native-confirm"]'), 'the native route keeps its own permission catalog');
-    assert(agentMenuTrigger.title.endsWith('本机') && agentMenuTrigger.querySelector('.picker-value').textContent === 'DeepSeek Harness',
+    assert(agentMenuTrigger.title.includes('DeepSeek Harness · 本机') && agentMenuTrigger.querySelector('.picker-agent').textContent === 'DeepSeek Harness',
       'the toolbar keeps the short Agent label and exposes the selected connection');
     const dshNativeModels = [...document.querySelectorAll('#model-picker option')].map(option => option.value).filter(Boolean);
     const dshModelPicker = document.querySelector('#model-picker');
     dshModelPicker.value = dshNativeModels.at(-1);
     dshModelPicker.dispatchEvent(new Event('change', { bubbles: true }));
-    agentMenuTrigger.click();
+    showAgentChoices();
     assert(dshFamily().querySelector('.picker-menu-item-check').textContent === '本机', 'the expanded Agent menu identifies the active connection');
     dshFamily().click();
     agentMenuPill.querySelector('.picker-menu-item[data-value="cfg-native-dsh"]').click();
     assert(dshModelPicker.value === dshNativeModels.at(-1), 'reselecting the current connection keeps the manually selected model');
-    agentMenuTrigger.click();
+    showAgentChoices();
     dshFamily().click();
     agentMenuPill.querySelector('.picker-menu-item[data-value="cfg-magpie-dsh"]').click();
     assert(document.querySelector('#agent-picker').value === 'cfg-magpie-dsh' && !document.querySelector('#home-mode-picker option[value="native-confirm"]') &&
@@ -1160,15 +1304,15 @@ export const test = String.raw`
     await waitFor(() => !document.querySelector('#refresh-models').disabled, 'the initial Magpie capability check finishes');
     window.__magpieEmpty = true;
     document.querySelector('#refresh-models').click();
-    await waitFor(() => agentMenuPill.querySelector('select').value === 'cfg-native-dsh', 'a gateway that loses its catalog falls back to the matching native Agent in a draft');
+    await waitFor(() => agentMenuPill.querySelector('#agent-picker').value === 'cfg-native-dsh', 'a gateway that loses its catalog falls back to the matching native Agent in a draft');
     assert(!agentMenuPill.querySelector('option[value="cfg-magpie-dsh"]') && prompt.value === "保留中的草稿",
       'confirmed model loss clears the stale route without discarding the draft');
     window.dispatchEvent(new CustomEvent('agent-studio:open-session', { detail: 'legacy-magpie' }));
-    await waitFor(() => agentMenuPill.querySelector('select').value === 'cfg-magpie-dsh' &&
+    await waitFor(() => agentMenuPill.querySelector('#agent-picker').value === 'cfg-magpie-dsh' &&
       document.querySelector('#model-picker').textContent.includes('暂无可用模型'), 'legacy Magpie history retains its connection without inventing a default model');
     assert(agentMenuPill.querySelector('option[value="cfg-magpie-dsh"]').disabled, 'the historical unavailable connection cannot be newly selected');
     document.querySelector('#new-chat').click();
-    assert(agentMenuPill.querySelector('select').value === 'cfg-native-dsh', 'leaving a legacy session restores the usable native entry');
+    assert(agentMenuPill.querySelector('#agent-picker').value === 'cfg-native-dsh', 'leaving a legacy session restores the usable native entry');
     window.__magpieEmpty = false;
     delete window.__savedCapabilities?.['cfg-magpie-dsh'];
     window.dispatchEvent(new CustomEvent('agent-studio:providers'));

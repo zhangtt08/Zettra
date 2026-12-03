@@ -24,8 +24,9 @@ The supervisor prefers the bundled sibling `lody-mcp-http-host.js`, retaining th
 existing internal-command fallback for source/dev layouts. The standalone entry
 keeps the SQLite runtime admission guard and calls the same authenticated HTTP
 host without loading the interactive CLI command graph or opening a workspace
-replica. Environment token, fd-3 handshake, stdin ownership, restart and tool
-routing remain under the existing daemon supervisor.
+replica. HTTP transport and tool modules load after the first request passes
+authorization and session-context checks. Environment token, fd-3 handshake,
+stdin ownership, restart and tool routing remain under the existing daemon supervisor.
 
 - The MCP HTTP host answers a strict HTTP client (Grok's Rust `rmcp`), which reports a
   never-completing response as a transport failure, not an MCP error. Every request must

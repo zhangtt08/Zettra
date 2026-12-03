@@ -5,14 +5,15 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { mkdir, writeFile, rename } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, rename } from "node:fs/promises";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import assert from "node:assert/strict";
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const root = path.join(desktop, "runtime-dist");
-const data = path.join(desktop, "runtime/state/chat-integration");
+const root = process.env.ZETTRA_VERIFICATION_RUNTIME || path.join(desktop, "runtime-dist");
+const data = await mkdtemp(path.join(os.tmpdir(), "zettra-synthetic-chat-"));
 const native = path.join(data, "native-fixture");
 const nativeConfig = path.join(native, ".codex/config.toml");
 await mkdir(path.dirname(nativeConfig), { recursive: true });
@@ -57,7 +58,7 @@ const output=v=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...v})+'\\n')
 createInterface({input:process.stdin}).on('line',line=>{void(async()=>{
 const{id,method,params}=JSON.parse(line);if(!method)return;
 if(method==='initialize')output({id,result:{protocolVersion:params.protocolVersion,agentCapabilities:{loadSession:false},agentInfo:{name:'synthetic-echo',version:'1'},authMethods:[]}});
-else if(method==='session/new'){const model=await readFile(path.join(process.env.CODEX_HOME,'config.toml'),'utf8');output({id,result:{sessionId:randomUUID(),models:{currentModelId:model,availableModels:[{modelId:model,name:'Synthetic echo'}]},modes:{currentModeId:'default',availableModes:[{id:'default',name:'Default'}]}}});}
+else if(method==='session/new'){const model=await readFile(path.join(process.env.CODEX_HOME,'config.toml'),'utf8');if(model==='fixture/signed-out'){output({id,error:{code:-32000,message:'Authentication required'}});return;}output({id,result:{sessionId:randomUUID(),models:{currentModelId:model,availableModels:[{modelId:model,name:'Synthetic echo'}]},modes:{currentModeId:'default',availableModes:[{id:'default',name:'Default'}]}}});}
 else if(method==='session/set_model')output({id,result:{}});
 else if(method==='session/prompt'){
 const text=params.prompt.filter(r=>r.type==='text').map(r=>r.text).join('\\n');
@@ -70,9 +71,16 @@ else output({id,result:{}});
   const config = await request("chatAddAgent", { name: "Synthetic echo", agentType: "codex", cliType: "custom", customAcp: { command: path.join(root, "node.exe"), args: [echoAgent] } });
   const probe = await request("chatRefresh", { configId: config.id });
   assert.deepEqual(probe.models.map((model) => model.id), ["native/synthetic"]);
-  await writeFile(nativeConfig + ".next", "native/new-catalog");
-  await rename(nativeConfig + ".next", nativeConfig);
+  await writeFile(nativeConfig + ".logout", "fixture/signed-out");
+  await rename(nativeConfig + ".logout", nativeConfig);
+  const loggedOut = await request("chatRefresh", { configId: config.id, force: true });
+  assert.equal(loggedOut.authRequired, true);
+  assert.deepEqual(loggedOut.models, []);
+  checks.push("the production bridge preserves the typed ACP authentication result and hides cached models");
+  await writeFile(nativeConfig + ".login", "native/new-catalog");
+  await rename(nativeConfig + ".login", nativeConfig);
   const refreshed = await request("chatRefresh", { configId: config.id, force: true });
+  assert.equal(refreshed.authRequired, false);
   assert.deepEqual(refreshed.models.map((model) => model.id), ["native/new-catalog"]);
   assert.deepEqual((await request("chatCatalog")).find((row) => row.id === config.id).models.map((model) => model.id), ["native/new-catalog"]);
   checks.push("probe follows an atomically replaced native settings file and persists the replacement model");
@@ -106,7 +114,7 @@ else output({id,result:{}});
   assert.ok(followup.includes(marker));
   assert.deepEqual((await request("chatRead", { sessionId })).turns.find((turn) => turn.id === followupId).items, [{ type: "text", text: followupText }]);
   checks.push("the same conversation retains context after restart");
-  await writeFile(path.join(data, "report.json"), `${JSON.stringify({ ok: true, syntheticOnly: true, realModelCalls: false, limits: ["Codex account quota exhausted until 2026-11-08 10:58; pipeline acceptance runs on a deterministic synthetic ACP fixture instead of the real model."], checks }, null, 2)}\n`);
+  await writeFile(path.join(data, "report.json"), `${JSON.stringify({ ok: true, syntheticOnly: true, realModelCalls: false, limits: ["The fixture exercises the production chat pipeline without using a provider account."], checks }, null, 2)}\n`);
   console.log(JSON.stringify({ ok: true, checks }));
 } finally {
   await request("stop").catch((error) => console.error(error.message));

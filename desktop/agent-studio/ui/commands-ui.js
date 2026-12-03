@@ -1,5 +1,6 @@
 import { runtimeRequest } from "./runtime-messages.js";
 import { mentionQuery, parseAssignedPrompt } from "./agent-mentions.js";
+import { openComposerPicker } from "./picker-menus.js";
 const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 const workspace = [
   ["new", "新建对话"], ["stop", "停止当前执行"],
@@ -77,15 +78,14 @@ export function installCommands(api) {
     if (mention) {
       visible = api.mentions().filter((row) => row.available &&
         row.aliases.some((alias) => alias.toLocaleLowerCase().includes(query)))
-        .map((row) => ({ display: '@' + row.label, mention: row, description: "指派" }));
+        .map((row) => ({ display: '@' + row.label, mention: row }));
     } else if (menuKind === "actions") {
       visible = [
-        { display: "@ 指派 Agent", action: "mention" },
-        { display: "多 Agent 接力", action: "relay" },
-        { display: "并行任务", action: "parallel" },
-        { display: "任务约定", action: "notes" },
-        { display: "添加附件", action: "attach" },
-        { display: "/ 指令", action: "commands" },
+        { display: "添加附件", action: "attach", icon: "paperclip" },
+        { display: "指派 Agent", action: "mention", key: "@" },
+        ...api.isCollaborating() ? [] : [{ display: "发起协作", action: "relay", icon: "users" }],
+        { display: "任务约定", action: "notes", icon: "document" },
+        { display: "Agent 指令", action: "commands", key: "/" },
       ];
     } else visible = entries().filter((row) => row.name.toLowerCase().includes(query));
     highlighted = Math.min(highlighted, Math.max(0, visible.length - 1));
@@ -93,13 +93,22 @@ export function installCommands(api) {
     const heading = mention ? "指派 Agent" : menuKind === "actions" ? "任务操作" : `${context().config?.name || "工作台"} 指令`;
     menu.setAttribute('aria-label', heading);
     menu.dataset.kind = menuKind;
-    menu.innerHTML = `<div class="command-menu-heading">${escape(heading)}${loading ? " · 读取中…" : ""}</div>${visible.length ? visible.map((row, index) => `<button type="button" id="compose-option-${index}" role="option" aria-selected="${index === highlighted}" data-command-index="${index}"${row.action ? ` data-compose-action="${row.action}"` : ""}><strong>${escape(row.display || '/' + row.name)}</strong>${row.description ? `<span>${escape(row.description).slice(0, 140)}</span>` : ""}</button>`).join("") : `<p class="command-empty">${mention ? "没有匹配的 Agent" : "没有匹配的指令"}</p>`}`;
+    document.querySelector("#commands-open").setAttribute("aria-expanded", String(menuKind === "actions"));
+    const menuHeading = menuKind === "actions" ? "" : `<div class="command-menu-heading">${escape(heading)}${loading ? " · 读取中…" : ""}</div>`;
+    menu.innerHTML = menuHeading + (visible.length ? visible.map((row, index) => `<button type="button" id="compose-option-${index}" role="option" aria-selected="${index === highlighted}" data-command-index="${index}"${row.action ? ` data-compose-action="${row.action}"` : ""}>${row.icon ? api.icon(row.icon) : row.key ? `<span class="command-key" aria-hidden="true">${row.key}</span>` : ""}<strong>${escape(row.display || '/' + row.name)}</strong>${row.description ? `<span>${escape(row.description).slice(0, 140)}</span>` : ""}</button>`).join("") : `<p class="command-empty">${mention ? "没有匹配的 Agent" : "没有匹配的指令"}</p>`);
     if (visible.length) prompt.setAttribute("aria-activedescendant", "compose-option-" + highlighted);
     else prompt.removeAttribute("aria-activedescendant");
     prompt.setAttribute("aria-expanded", "true");
     menu.hidden = false;
   }
-  function close() { ++menuRevision; menu.hidden = true; prompt.setAttribute("aria-expanded", "false"); prompt.removeAttribute("aria-activedescendant"); }
+  function close() {
+    ++menuRevision;
+    if (menu.hidden) return;
+    menu.hidden = true;
+    document.querySelector("#commands-open").setAttribute("aria-expanded", "false");
+    prompt.setAttribute("aria-expanded", "false");
+    prompt.removeAttribute("aria-activedescendant");
+  }
   async function show() {
     menuKind = "commands";
     const revision = ++menuRevision, agent = context().config?.id;
@@ -175,12 +184,18 @@ export function installCommands(api) {
     api.text(""); close();
     if (intent.type === "new") api.newChat();
     if (intent.type === "stop") await api.stop();
-    if (intent.type === "model" || intent.type === "agent") {
-      const trigger = document.querySelector(`.picker-select:has(> #${intent.type}-picker) > .picker-trigger`);
-      trigger.focus();
-      if (trigger.getAttribute("aria-expanded") === "false") trigger.click();
-    }
+    if (intent.type === "model" || intent.type === "agent") openComposerPicker(intent.type);
     return true;
+  }
+  function insertMention() {
+    prompt.focus();
+    if (prompt.value.trimStart().startsWith("@")) prompt.setRangeText("\n@", prompt.value.length, prompt.value.length, "end");
+    else {
+      prompt.value = prompt.value ? "@ " + prompt.value : "@";
+      prompt.setSelectionRange(1, 1);
+    }
+    api.text(prompt.value);
+    showMentions();
   }
   function choose(index) {
     const row = visible[index]; if (!row) return;
@@ -194,19 +209,11 @@ export function installCommands(api) {
     }
     if (row.action) {
       close(); prompt.focus();
-      if (row.action === "mention") {
-        if (prompt.value.trimStart().startsWith("@")) prompt.setRangeText("\n@", prompt.value.length, prompt.value.length, "end");
-        else {
-          const text = prompt.value;
-          prompt.value = text ? "@ " + text : "@";
-          prompt.setSelectionRange(1, 1);
-        }
-        api.text(prompt.value);
-        showMentions();
-      } else if (row.action === "commands") {
+      if (row.action === "mention") insertMention();
+      else if (row.action === "commands") {
         if (!prompt.value) api.text("/");
         void show();
-      } else api.action(row.action);
+      } else api.actions[row.action]?.();
       return;
     }
     prompt.value = `/${row.name}${row.immediate ? "" : " "}`; close(); prompt.focus();

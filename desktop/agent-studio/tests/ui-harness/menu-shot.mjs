@@ -73,18 +73,12 @@ while (!(await evaluate("Boolean(document.querySelector('.home-view'))"))) {
 await evaluate("document.documentElement.dataset.theme='dark'; true");
 // Sync Magpie then switch to the DSH config so the model picker carries grouped routes.
 await evaluate("(async () => { const invoke = window.__TAURI__.core.invoke; await invoke('runtime_request', { action: 'start', payload: null }); for (let i = 0; i < 60; i++) { const st = await invoke('runtime_request', { action: 'status', payload: null }); if (st.state === 'ready') break; await new Promise(r => setTimeout(r, 300)); } window.dispatchEvent(new CustomEvent('agent-studio:runtime', { detail: { state: 'ready', chatReady: true, version: '0.104.0', pid: 1234 } })); await new Promise(r => setTimeout(r, 1200)); const syncInvoke = window.__TAURI__.core.invoke; await syncInvoke('runtime_request', { action: 'chatMagpie', payload: {} }); window.dispatchEvent(new CustomEvent('agent-studio:providers')); await new Promise(r => setTimeout(r, 900)); window.dispatchEvent(new CustomEvent('agent-studio:runtime', { detail: { state: 'ready', chatReady: true, version: '0.104.0', pid: 1234 } })); await new Promise(r => setTimeout(r, 900)); await invoke('runtime_request', { action: 'chatMagpie', payload: {} }); window.dispatchEvent(new CustomEvent('agent-studio:providers')); await new Promise(r => setTimeout(r, 700)); const picker = document.querySelector('#agent-picker'); picker.value = 'cfg-magpie-dsh'; picker.dispatchEvent(new Event('change', { bubbles: true })); await new Promise(r => setTimeout(r, 900)); return true; })()");
-// open the model picker cascade, then walk into the 模型 row so the shot
-// shows the grouped model submenu like DSH. Re-assert dark here: the app
-// module re-applies its localStorage theme after the initial set above.
+// Re-assert dark after the app re-applies its saved theme.
 await evaluate("document.documentElement.dataset.theme='dark'; localStorage.setItem('agent-studio-theme','dark'); true");
 await evaluate("document.querySelector('#model-picker').closest('.picker-select').click(); true");
 await new Promise((r) => setTimeout(r, 350));
-const cascadeInfo = await evaluate("(() => { const rows = [...document.querySelectorAll('.picker-menu-cascade .picker-menu-row')]; return rows.map(r => r.querySelector('.picker-menu-row-label')?.textContent); })()");
-console.log('CASCADE:', JSON.stringify(cascadeInfo));
 const effortDebug = await evaluate("(() => { const s = document.querySelector('#effort-select'); return { exists: Boolean(s), options: s ? s.options.length : 0, host: Boolean(document.querySelector('#thinking-controls')), hostHidden: document.querySelector('#thinking-controls')?.hidden }; })()");
 console.log('EFFORT:', JSON.stringify(effortDebug));
-await evaluate("[...document.querySelectorAll('.picker-menu-cascade .picker-menu-row')][0].click(); true");
-await new Promise((r) => setTimeout(r, 350));
 const agentInfo = await evaluate("(() => { const a = document.querySelector('#agent-picker'); return [...a.options].map(o => o.value + ':' + o.text); })()"); console.log('AGENTS:', JSON.stringify(agentInfo));const modelInfo = await evaluate("(() => { const s = document.querySelector('#model-picker'); return { groups: [...s.querySelectorAll('optgroup')].map(g => g.label + ':' + g.querySelectorAll('option').length), options: s.options.length }; })()");
   console.log(JSON.stringify({ modelInfo }));
 const menuInfo = await evaluate("(() => { const m = document.querySelector('.picker-menu'); return m ? { search: m.querySelector('.picker-menu-search')?.placeholder || null, headers: [...m.querySelectorAll('.picker-menu-header')].map(h => h.textContent), items: m.querySelectorAll('.picker-menu-item').length } : null; })()");
@@ -93,20 +87,15 @@ const shot = await send("Page.captureScreenshot", { format: "png" });
 await mkdir(outDir, { recursive: true });
 const out = path.join(outDir, "menu-dark.png");
 await writeFile(out, Buffer.from(shot.data, "base64"));
-// clipped close-ups: the cascade panel itself, then the effort submenu
+// Capture the model list and the secondary effort menu.
 const clipShot = async (name) => {
   const rect = await evaluate("(() => { const r = document.querySelector('.picker-menu').getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()");
   const clipped = await send("Page.captureScreenshot", { format: "png", clip: { ...rect, scale: 2 } });
   await writeFile(path.join(outDir, name), Buffer.from(clipped.data, "base64"));
   console.log(name, JSON.stringify(rect));
 };
-await evaluate("document.body.click(); true");
-await new Promise((r) => setTimeout(r, 200));
-await evaluate("document.querySelector('#model-picker').closest('.picker-select').click(); true");
-await new Promise((r) => setTimeout(r, 250));
-await clipShot("cascade-panel.png");
-// second shot: the 推理等级 submenu through the cascade
-await evaluate("[...document.querySelectorAll('.picker-menu-cascade .picker-menu-row')][1].click(); true");
+await clipShot("model-panel.png");
+await evaluate("document.querySelector('[data-picker-reasoning]:not([hidden])').click(); true");
 await new Promise((r) => setTimeout(r, 250));
 await clipShot("effort-panel.png");
 const effortMenuInfo = await evaluate("(() => { const m = document.querySelector('.picker-menu'); return m ? { items: [...m.querySelectorAll('.picker-menu-item')].map(i => i.textContent), chip: document.querySelector('.model-pill .picker-effort')?.textContent } : null; })()");

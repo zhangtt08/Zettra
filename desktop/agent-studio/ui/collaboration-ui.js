@@ -109,16 +109,23 @@ function render() {
         ${run.state === 'running' ? `<button class="secondary-button" data-relay-action="pause" ${busy ? 'disabled' : ''}>暂停接力</button>` : ''}
         ${run.state === 'paused' || planning ? `<button class="${needsPermission ? 'secondary' : 'primary'}-button" data-relay-action="resume" ${busy ? 'disabled' : ''}>${planning ? (run.error ? '继续分工' : '刷新进度') : (failedStep ? '重试当前步骤' : '继续接力')}</button>` : ''}
         ${run.handedOff ? '<button type="button" class="primary-button" data-relay-parallel>查看并行任务</button>' : `<button class="${active ? 'secondary' : 'primary'}-button" data-relay-results ${busy || resultBusy ? 'disabled' : ''}>${resultBusy ? '读取中…' : result ? '刷新成果' : '查看成果'}</button>`}
-        ${active ? `<button class="text-button" data-relay-action="end" ${busy ? 'disabled' : ''}>结束接力</button>` : ''}
       </div>
       ${run.state === 'running' || (planning && !run.error) || run.steps[run.index]?.phase === 'running' ? '<p class="settings-hint relay-action-hint">停止当前回合请打开执行对话。</p>' : ''}
+      <p class="settings-error" role="alert" ${resultError ? '' : 'hidden'}>${escape(resultError)}</p>
+      <div data-relay-result-slot></div>
       ${run.steps.length ? stepList(run, openDetails) : ''}
       ${timeline(run, openDetails.has('timeline'))}
-      <div class="schedule-actions relay-secondary-actions">${run.projectId ? `<button class="text-button" data-project-review="${escape(run.projectId)}" data-review-label="共享工作区的全部修改">项目文件与差异</button>` : ''}<button class="text-button" data-relay-reuse ${busy ? 'disabled' : ''}>复用分工</button></div>
-      <p class="settings-error" role="alert" ${resultError ? '' : 'hidden'}>${escape(resultError)}</p>`;
+      <details class="collab-disclosure" data-relay-disclosure="actions" ${openDetails.has('actions') ? 'open' : ''}>
+        <summary>任务操作</summary>
+        <div class="schedule-actions">
+          ${run.projectId ? `<button class="text-button" data-project-review="${escape(run.projectId)}" data-review-label="共享工作区的全部修改">文件与差异</button>` : ''}
+          <button class="text-button" data-relay-reuse ${busy ? 'disabled' : ''}>复用分工</button>
+          ${active ? `<button class="text-button" data-relay-action="end" ${busy ? 'disabled' : ''}>结束接力</button>` : ''}
+        </div>
+      </details>`;
     if (result?.run.id === run.id) {
       const outdated = fingerprint(result.run) !== fingerprint(run);
-      host.insertAdjacentHTML('beforeend', `<section class="relay-results" aria-label="协作成果"><div class="relay-step-heading"><h2>协作成果</h2><button class="secondary-button" data-relay-copy-report ${outdated || resultBusy ? 'disabled' : ''}>复制汇总</button></div>${outdated ? '<p class="schedule-zone">请刷新成果后复制。</p>' : ''}${result.steps.map((step, index) => `<article><h3>步骤 ${index + 1} · ${escape(step.agentName === step.configId ? name(step.configId) : step.agentName)} <span class="schedule-tag">${labels[step.phase] || '执行中'}</span></h3>${step.text ? `<div class="markdown">${renderMarkdown(step.text, `relay:${result.run.id}:${step.turnId}`)}</div><button class="copy-reply" data-copy-turn="${step.turnId}">复制回复</button>` : '<p class="schedule-zone">暂无可见文本成果。</p>'}${step.truncated ? '<p class="settings-warning">本步内容较长，已截断显示；完整内容请打开执行对话。</p>' : ''}</article>`).join('')}</section>`);
+      host.querySelector('[data-relay-result-slot]').innerHTML = `<section class="relay-results" aria-label="协作成果"><div class="relay-step-heading"><h2>协作成果</h2><button class="secondary-button" data-relay-copy-report ${outdated || resultBusy ? 'disabled' : ''}>复制汇总</button></div>${outdated ? '<p class="schedule-zone">请刷新成果后复制。</p>' : ''}${result.steps.map((step, index) => `<article><h3>步骤 ${index + 1} · ${escape(step.agentName === step.configId ? name(step.configId) : step.agentName)} <span class="schedule-tag">${labels[step.phase] || '执行中'}</span></h3>${step.text ? `<div class="markdown">${renderMarkdown(step.text, `relay:${result.run.id}:${step.turnId}`)}</div><button class="copy-reply" data-copy-turn="${step.turnId}">复制回复</button>` : '<p class="schedule-zone">暂无可见文本成果。</p>'}${step.truncated ? '<p class="settings-warning">本步内容较长，已截断显示；完整内容请打开执行对话。</p>' : ''}</article>`).join('')}</section>`;
     }
   } else host.innerHTML = `<div class="schedule-editor-empty"><h2>接力协作</h2><p>写下目标，Agent 分工后依次执行。</p><button class="primary-button" data-relay-new>创建第一个协作</button></div>`;
   if (activeSummary) page.querySelector(`[data-relay-disclosure="${CSS.escape(activeSummary)}"] > summary`)?.focus({ preventScroll: true });
@@ -155,7 +162,7 @@ async function refresh() {
 }
 async function open(id) {
   if (id) { selected = id; draft = null; clearResults(); }
-  window.AgentStudioRuntime?.close(); window.AgentStudioSchedules?.close(); window.AgentStudioNotices?.close();
+  window.AgentStudioRuntime?.close();
   page.hidden = false; document.documentElement.classList.add('collaboration-open');
   page.classList.add('entering'); setTimeout(() => page.classList.remove('entering'), 240);
   document.querySelector('[data-action="collaboration"]').classList.add('active');
@@ -204,14 +211,13 @@ page.addEventListener('click', (event) => {
 });
 page.addEventListener('change', (event) => {
   if (draft && event.target.name?.startsWith('agent-')) { draft.steps[Number(event.target.name.slice(6))].model = ''; render(); }
-  if (draft && draft.mode === 'auto' && event.target.name?.startsWith('participant-model-')) { const id = event.target.name.slice('participant-model-'.length); if (event.target.value) draft.models[id] = event.target.value; else delete draft.models[id]; window.__dbgChange = id + '=' + event.target.value + ' models=' + JSON.stringify(draft.models); }
+  if (draft && draft.mode === 'auto' && event.target.name?.startsWith('participant-model-')) { const id = event.target.name.slice('participant-model-'.length); if (event.target.value) draft.models[id] = event.target.value; else delete draft.models[id]; }
   if (event.target.id === 'relay-history' && event.target.value) { selected = event.target.value; draft = null; clearResults(); render(); void refresh(); }
 });
 page.addEventListener('submit', (event) => {
   if (event.target.id !== 'relay-form' || !draft) return;
   event.preventDefault();
   if (draft.mode === 'auto') { if (!draft.leadId) return;
-    window.__dbgSubmit = 'participants=' + JSON.stringify(draft.participants) + ' models=' + JSON.stringify(draft.models);
     const models = {}; for (const id of draft.participants) if (draft.models[id]) models[id] = draft.models[id];
     void mutate({ action: 'start', id: draft.id, goal: draft.goal, ...(draft.projectId ? { projectId: draft.projectId } : {}), leadId: draft.leadId,
       ...(draft.participants.length >= 2 ? { participants: [...draft.participants], ...(Object.keys(models).length ? { models } : {}) } : {}) }); return; }

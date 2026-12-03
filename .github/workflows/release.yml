@@ -13,7 +13,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  zettra-tag:
+    if: github.repository != 'LodyAI/Lody' && !github.event.deleted
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check the tagged desktop version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node desktop/agent-studio/scripts/check-release-version.mjs "$RELEASE_TAG"
+
   release:
+    if: github.repository == 'LodyAI/Lody' && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: write

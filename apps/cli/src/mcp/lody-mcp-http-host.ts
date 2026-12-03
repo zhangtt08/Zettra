@@ -1,17 +1,11 @@
 import http from 'node:http';
 import { writeSync } from 'node:fs';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler } from '@modelcontextprotocol/server';
 import { SessionIdSchema } from '@lody/shared';
 import { getLocalControlSocketPath } from '@lody/shared/node/local-ipc';
 import { createFileLogger, type Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
-import {
-  buildLodyMcpServer,
-  runWithMcpSessionContext,
-  type McpSessionContext,
-} from './lody-mcp-server';
+import type { McpSessionContext } from './lody-mcp-server';
 import { canReadProcNetTcp, lookupLoopbackPeerUid } from './loopback-peer-uid';
 import {
   MCP_HTTP_MACHINE_ID_HEADER,
@@ -292,7 +286,16 @@ async function handleRequest(
     return;
   }
 
+  // Only authenticated calls with a session context load the tool graph.
+  const [
+    { buildLodyMcpServer, runWithMcpSessionContext },
+    { NodeStreamableHTTPServerTransport, toNodeHandler },
+  ] = await Promise.all([import('./lody-mcp-server'), import('@modelcontextprotocol/node')]);
+  if (res.destroyed) return;
+
   if (req.headers['mcp-protocol-version'] === '2026-07-28') {
+    const { createMcpHandler } = await import('@modelcontextprotocol/server');
+    if (res.destroyed) return;
     const handler = createMcpHandler(buildLodyMcpServer);
     res.on('close', () => void handler.close());
     await runWithMcpSessionContext(context, () => toNodeHandler(handler)(req, res));

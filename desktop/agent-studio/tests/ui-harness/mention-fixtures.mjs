@@ -39,11 +39,61 @@ export const test = String.raw`
       const prompt = $('#prompt'), form = $('#composer-form'), menu = $('#command-menu');
       const type = (text) => { prompt.value = text; prompt.focus(); prompt.setSelectionRange(text.length,text.length); prompt.dispatchEvent(new Event('input',{bubbles:true})); };
       const actions = () => window.__calls.filter((row) => row.action === 'chatSend' || row.action === 'collaboration' && row.payload?.action === 'start');
-      assert($('#composer-mode-row').hidden, 'the default composer has no collaboration control row');
+      const setup = $('#collaboration-setup');
+      const home = document.querySelector('.workbench-project .picker-trigger');
+      const chooseAction = (action) => {
+        $('#commands-open').click();
+        menu.querySelector('[data-compose-action="' + action + '"]').click();
+      };
+      assert(setup.hidden && $('#composer-connect').hidden && $('#action-button').ariaLabel === '发送消息' &&
+        prompt.placeholder.includes('@'), 'the home composer starts in chat mode and makes direct assignment discoverable');
+      const r = home.getBoundingClientRect();
+      assert(r.height >= 28 && home.closest('.composer-toolbar') && r.right <= innerWidth,
+        'workspace selection is visible in the composer toolbar');
+      type('保留当前草稿');
+      chooseAction('mention');
+      assert(menu.dataset.kind === 'agents' && !menu.hidden && prompt.value === '@ 保留当前草稿' && !actions().length,
+        'the visible assignment action opens the shared Agent list and preserves unsent text');
+      type('保留当前草稿');
+      chooseAction('relay');
+      assert(!setup.hidden && !$('#multiagent-panel').open && prompt.value === '保留当前草稿' &&
+        $('#action-button').ariaLabel === '发起协作' && prompt.placeholder.includes('协作目标') &&
+        document.activeElement === prompt && !actions().length, 'the menu enters collaboration with one collapsed settings row and no dispatch');
+      $('#commands-open').click();
+      assert(!menu.querySelector('[data-compose-action="relay"]') && menu.querySelector('[data-compose-action="notes"]'),
+        'collaboration avoids a duplicate entry and keeps notes in the shared menu');
+      $('#commands-open').click();
+      $('#mode-normal').click();
+      assert(setup.hidden && prompt.value === '保留当前草稿' && document.activeElement === prompt && $('#action-button').ariaLabel === '发送消息',
+        'leaving collaboration restores the message input with its draft');
+      const attachmentClick = new Promise(resolve => $('#attachment-input').addEventListener('click', event => {
+        event.preventDefault(); resolve();
+      }, { once:true }));
+      chooseAction('attach');
+      await attachmentClick;
+      assert(prompt.value === '保留当前草稿' && !actions().length, 'the attachment shortcut uses the existing file input');
+      home.click();
+      $('.workbench-project .picker-menu-footer').click();
+      assert(!$('#runtime-dialog').hidden && $('#runtime-dialog [data-settings-tab="projects"]').getAttribute('aria-current') === 'page'
+        && prompt.value === '保留当前草稿' && !actions().length, 'workspace management opens from the picker and preserves the draft');
+      $('#runtime-dialog [data-engine="close"]').click();
+      const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = (name, args) =>
+        name === 'runtime_request' && args.action === 'chatCatalog' ? Promise.resolve([]) : invoke(name, args);
+      window.dispatchEvent(new Event('agent-studio:providers'));
+      await wait(() => !$('#composer-connect').hidden);
+      $('#home-connect').click();
+      assert(!$('#runtime-dialog').hidden && $('#runtime-dialog [data-settings-tab="agents"]').getAttribute('aria-current') === 'page'
+        && prompt.value === '保留当前草稿', 'an empty Agent catalog offers connection settings without losing the draft');
+      $('#runtime-dialog [data-engine="close"]').click();
+      window.__TAURI__.core.invoke = invoke;
+      window.dispatchEvent(new Event('agent-studio:providers'));
+      await wait(() => $('#composer-connect').hidden && $('#agent-picker [value="cfg-2"]'));
+      assert($('#composer-connect').hidden, 'a populated catalog restores the default home controls');
       type('保留当前草稿');
       $('#commands-open').click();
       assert(menu.dataset.kind === 'actions' && !!menu.querySelector('[data-compose-action="relay"]') &&
-        !!menu.querySelector('[data-compose-action="parallel"]') && prompt.value === '保留当前草稿', 'the + menu groups existing task actions and preserves the draft');
+        !menu.querySelector('[data-compose-action="parallel"]') && prompt.value === '保留当前草稿', 'the + menu groups existing task actions and preserves the draft');
       menu.querySelector('[data-compose-action="mention"]').click();
       assert(prompt.value.startsWith('@ ') && prompt.selectionStart === 1, 'the + action puts the destination before an existing draft');
       type('@Qod');
@@ -54,6 +104,8 @@ export const test = String.raw`
       form.requestSubmit();
       await wait(() => actions().some(row => row.action === 'chatSend'));
       const sent = actions().find(row => row.action === 'chatSend').payload;
+      assert($('#composer-connect').hidden && $('#commands-open').getBoundingClientRect().height > 0,
+        'the same task menu stays reachable in an active chat');
       assert(sent.configId === 'cfg-2' && sent.text === '检查交付目录', 'one mention targets the named connection through chatSend');
       $('#new-chat').click();
       type('@Codex 梳理目录\n@Qoder CN 复核结果\n并列出遗漏');

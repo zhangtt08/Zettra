@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import wasm from 'vite-plugin-wasm';
 import { devinRuntimeContractPlugin } from './scripts/devin-runtime-contract.mjs';
+import { zettraFlockTrial } from './scripts/zettra-flock-trial.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,11 +39,12 @@ const explicitlyExternal = new Set([
   'tinypool',
 ]);
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   // Node 22 supports native top-level await, including wasm initialization.
   // The browser compatibility transform reparses every emitted chunk into an
   // additional SWC AST and exhausts the 2 GB packaging heap on this bundle.
-  plugins: [wasm(), devinRuntimeContractPlugin()],
+  plugins: [wasm(), devinRuntimeContractPlugin(),
+    ...(mode === 'zettra-flock-trial' ? [zettraFlockTrial(process.env.ZETTRA_FLOCK_MIT_PACKAGE)] : [])],
   define: inlineEnv,
   resolve: {
     alias: {
@@ -122,4 +124,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

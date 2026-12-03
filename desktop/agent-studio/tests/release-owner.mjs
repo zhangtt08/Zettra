@@ -54,7 +54,8 @@ export async function verifyOwner(executable, reportPath) {
     const exeSha256 = createHash('sha256').update(await readFile(executable)).digest('hex');
     checks.push('verification uses its own app identity, data directory, native fixture and pipes');
     const report = { ok:true, verificationMode:'owner-only', isolatedDataDirectory:data, physicalClickVerified:false, executable,exeSha256,startupMs,statusMs,exitCode,checks };
-    await writeFile(reportPath,JSON.stringify(report,null,2)); console.log(JSON.stringify(report));
+    await writeFile(reportPath,JSON.stringify(report,null,2));
+    console.log(JSON.stringify({ ok:true, exeSha256, checkCount:checks.length }));
   } finally {
     if (child.exitCode === null) { child.stdin.end('agent-studio:exit\n'); const ended = await Promise.race([exited.then(() => true),delay(25000,undefined,{ref:false}).then(() => false)]); if (!ended) { child.kill(); await exited; } }
   }

@@ -1,1 +1,133 @@
-AGENTS.md
+# React hooks
+
+Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: [README.md](README.md).
+
+## Conversation scrolling
+
+- The scroll engine owns the viewport: [its rules](../lib/conversation-scroll/AGENTS.md).
+- Only viewport/tail/selection render bodies; other reads keep placeholders.
+- Key readiness/window by the view; a new view resets both. Before the
+  first viewport report the window is the tail plus the restored anchor's turn;
+  ignore reports until the initial window is ready.
+- A cached session renders in the frame after its click: no promise tick,
+  effect-only state or deferred setState before its first cycle.
+
+## GitHub PR access
+
+- Public PR reads grant no hosted write access and never reuse authenticated
+  caches. Known repository IDs must match.
+
+## Sharing errors
+
+- Keep error operation context independent of React progress state (which resets in
+  `finally`). `lib/session-share-errors.ts` maps only known codes to localized advice;
+  never display raw errors or claim a lost mutation response proves failure.
+
+## Session, auth, and app shell
+
+- Authenticated cloud queries share one subscription/retry budget per client,
+  session and arguments. Retry only opaque server failures; return loading instead
+  of stale access rows, then throw on exhaustion. Keep auth recovery separate and
+  crash-screen recovery user initiated. [Implementation](README.md#cloud-query-recovery).
+
+- Cloud auth recovery has a per-session attempt budget and per-attempt deadline.
+  Loading/visibility transitions must not reset it; exhausted recovery requires
+  explicit retry or sign-in. Preserve mounted routes and local data.
+  [Contract](../../../../specs/auth-recovery.md).
+
+- Session ACP catalogs use the bound Provider's runtime overrides.
+
+- History uses SessionData commands.
+- Existing-session run-config drafts store only edited fields, scoped to account,
+  workspace and session. Only successful local admission retires captured field
+  generations; remote Turns never consume them. Never retain history IDs or empty
+  visited-session entries. Deletion/account teardown invalidates edit callbacks;
+  navigation preserves intent. [Contract](../../../../specs/session-run-config-drafts.md).
+- Held-send config is a session/runtime-scoped input to selection, never a stored
+  resolved selection. Keep its logical Turn fence across history/queue handoff;
+  next-draft edits win and attachment progress does not rebuild the catalog.
+- A proven-undelivered steer (`no-active-turn` or `promotion-failed`) repairs ordinary
+  dispatch for pending/seen entries even if CLI already changed their status. Never
+  repair active, terminal, removed, or delivery-unknown turns.
+
+- `useStableSession` treats an HTTP 401 from `authClient.useSession()` as potentially
+  stale and verifies it once with the current credential. Only a second 401 for the
+  unchanged local token is terminal: stop retrying, ignore cached user/bootstrap and
+  grace state, and confirm unauthenticated so the root sign-out path clears both Lody
+  auth state and platform credential storage. A rotated token or successful
+  verification fences late responses from an older login. Native login holds
+  `nativeSignInInProgressAtom` from the first sign-in request through successful page
+  replacement, and root session invalidation must respect that fence. Never treat a
+  transport failure (timeout, 5xx, `Client disconnected`) as terminal; those stay
+  retryable and must not sign out a recoverable user.
+- `use-session-doc.ts` publishes the initial mirror snapshot immediately, then coalesces
+  history-only mirror bursts to the latest snapshot once per animation frame through
+  `lib/latest-frame-subscription.ts`. Control state (`session`, message queue, fork,
+  preview, external cursor) stays synchronous: never delay it behind transcript rendering
+  or restore a direct `setState` for history-only mirror events.
+- `use-safe-area-insets.ts` is ONE module-level store: never add a per-instance
+  `getComputedStyle`. Keep the snapshot identity stable while values hold, and the resize
+  listeners for the document's life.
+- `use-keyboard-navigation.ts` issues at most one session navigation per painted frame:
+  with no frame outstanding a press navigates and re-anchors on the route; during an owed
+  frame it only advances the target. Not a time-based debounce.
+
+## Workspace catalog
+
+- `use-workspace-catalog.ts` reads the ref-counted room in
+  `lib/workspace-catalog-room.ts`. Never open, subscribe or join per mount. MCP servers
+  and Agent Roles share that ONE Flock document; their hooks derive from the room and
+  preserve snapshot identity across mounts.
+- Role/MCP catalog `upsert`/`remove` resolve on DURABILITY; upload runs independently
+  and no surface waits for or reports it.
+- MCP: [rules](../../../../specs/project-default-mcp.md).
+- Role filtering uses shared `listAccessibleAgentRoles` / `resolveAgentRoleAvailability`,
+  never local predicates. Availability stays `unknown` until bound machine configs load;
+  subscribe exactly those machines. Settings rows describe their own binding;
+  `machine_offline` belongs to the group pill.
+
+## Code Collab
+
+- File-index hooks borrow owner-session resources from the workspace Effect
+  `ScopedCache`, never open/scan/subscribe/join per mount. Subscribe before cold scan,
+  advance by batches and compare Flock versions before remote catch-up rescans.
+- Each entry owns a loro-repo Flock lease. LRU eviction closes room and Flock
+  subscriptions, releases the lease, then unloads the replica. Late room joins after
+  eviction must unsubscribe and best-effort unload again. Never cache failed opens;
+  invalidate failed resources after their last borrower releases.
+- Workspace disposal closes borrower Scopes before destroying the repo. Provider
+  memoization includes cache-resource identity. Local-machine RPC snapshots seed the
+  shared resource before exposure; later Flock events stay deduplicated across mounts.
+
+## Mobile prompts and Live Activity
+
+- `use-app-store-review-prompt.ts` takes its baseline only from the first
+  ready-and-synced session snapshot. Hydrated turns seed eligibility but never trigger
+  a prompt; later finalized turns are processed once, and streaming updates with no new
+  outcome must not synchronously rewrite local storage. Its idle timer depends on the
+  stable candidate turn id, not the derived outcomes array, and the negative-context
+  gate reaches that timer through a ref.
+- Persisted state (`lody:app-store-review:v2:<userId>`) is device-local, not synced, and
+  deliberately NOT in `clear-local-cache.ts` (user state, not cache). Store only the
+  newest 50 completed-turn timestamps plus the last attempt time.
+- NO stored time may ever be in the future: reject future input (deferred, not lost)
+  and drop stored future times.
+- Keep the product gates at engagement + cooldown + a narrow negative-context check;
+  never add a rate limiter on top of StoreKit's own cap.
+- `mobile/app_store_review_prompt_requested` fires once per actual bridge call;
+  `_blocked` names the FIRST gate a candidate turn died on (policy gates from
+  `resolveAppStoreReviewBlockReason`, plus missing bridge, text entry, interaction
+  cancel, hidden app) and is deduplicated per user AND per reason for the process
+  lifetime. Keep both bounds when adding a gate.
+- `use-lody-live-activity.ts` throttles the summary INPUT (the bridge debounce cannot):
+  EVERY summary input goes through one leading-edge throttle whose trailing deadline
+  is anchored to the last EMIT; one input left outside it restores starvation.
+- Nothing reaching the payload memo may carry a per-render identity: depend on the
+  permission candidate's key.
+- Keep the 250ms bridge debounce.
+- Pending permissions from the UNTHROTTLED list flush the window. Summaries stay
+  silent and refresh all rows; ordinary Push owns alerts.
+- Compute nothing when the feature is off: `iosLiveActivitiesEnabledAtom` and the
+  native iOS shell are BOTH required and are not equivalent. Derive the activity id
+  separately from that gate so the disable and unmount paths can still end an activity
+  the payload no longer describes.

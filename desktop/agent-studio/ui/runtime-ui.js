@@ -23,28 +23,21 @@ const connectionStates = new Map();
 const agentDraft = { preset: "zcode", executable: "" };
 const extensionDraft = { name: "", command: "", args: '["--acp"]', env: "{}" };
 const magpieDraft = { gateway: "http://127.0.0.1:3425" };
-let updateState, updateDraft, updateAction, updateError = '';
+let updateState, updateAction, updateError = '';
 const openSettingsDetails = new Set();
 // 一体化设置：相似能力归入同一板块（Agent 接入/管理 → Agent；项目与归档 → 工作区）。
 const labels = { general: "通用", agents: "Agent", projects: "工作区", backup: "备份与恢复" };
 // 旧板块名作为别名路由，测试与外部调用无需同步改动。
 const tabAlias = { extensions: "agents", archives: "projects" };
-const navIcons = {
-  archives: '<svg viewBox="0 0 16 16"><path d="M3 3h7l3 3v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M6 8h4"/></svg>',
-  general: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 2v2M8 12v2M2 8h2M12 8h2"/></svg>',
-  agents: '<svg viewBox="0 0 16 16"><rect x="3" y="4.5" width="10" height="8" rx="2"/><circle cx="6" cy="8" r="1"/><circle cx="10" cy="8" r="1"/><path d="M6 3.5V2M10 3.5V2"/></svg>',
-  projects: '<svg viewBox="0 0 16 16"><path d="M2 5.5V4a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>',
-  backup: '<svg viewBox="0 0 16 16"><path d="M8 2v7M5 6l3-3 3 3M3 10v2.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V10"/></svg>',
-  extensions: '<svg viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><path d="M11.25 9v4.5M9 11.25h4.5"/></svg>',
-};
 const presets = [["zcode", "ZCode"], ["deepseek", "DeepSeek Harness"], ["codex", "Codex"], ["qoder", "Qoder CN"]];
-const page = document.createElement("section");
+const page = document.createElement("dialog");
 page.id = "runtime-dialog";
 page.className = "settings-page";
 page.hidden = true;
-page.setAttribute("aria-label", "设置");
+page.setAttribute("aria-labelledby", "settings-title");
 document.querySelector(".main-pane").append(page);
 const button = document.querySelector("#runtime-open");
+const updateLink = document.querySelector("#update-open");
 const disabled = () => working || connecting || backupWork ? "disabled" : "";
 function connectionStatus(key, rows) {
   const message = connectionStates.get(key);
@@ -53,27 +46,40 @@ function connectionStatus(key, rows) {
   return count ? `${count} 个模型` : message || (rows.some((row) => row.fetchedAt) ? '可用 · 默认模型' : rows.length ? '待检测' : '未连接');
 }
 function updatePage() {
-  const draft = updateDraft || updateState || { endpoint: '', automatic: true };
   const busy = updateAction || updateState?.busy || updateState?.phase === 'installing';
   const controlsDisabled = busy || !updateState ? 'disabled' : '';
-  const canCheck = updateState && !busy && !updateDraft;
+  const canCheck = updateState && !busy;
   const available = updateState?.available;
-  return `<div class="settings-section" id="update-settings"><h2>软件更新</h2>
+  return `<div class="settings-section" id="update-settings"><h2 tabindex="-1">软件更新</h2>
     <form id="update-settings-form" class="settings-form">
       <div class="settings-row">
         <span class="settings-hint">${updateState?.currentVersion ? '版本 ' + escape(updateState.currentVersion) : '正在读取版本…'}</span>
         <div class="settings-row-actions">
-          <label class="desktop-preference"><span>自动检查更新</span><input type="checkbox" name="automatic" ${draft.automatic ? 'checked' : ''} ${controlsDisabled}></label>
+          <label class="desktop-preference"><span>自动检查更新</span><input type="checkbox" name="automatic" ${updateState?.automatic !== false ? 'checked' : ''} ${controlsDisabled}></label>
           <button class="secondary-button" type="button" data-update-action="check" ${canCheck ? '' : 'disabled'}>检查更新</button>
-          ${available ? `<button class="primary-button" type="button" data-update-action="install" ${canCheck ? '' : 'disabled'}>下载并安装</button>` : ''}
+          ${available?.releasePage ? `<button class="secondary-button" type="button" data-update-action="openRelease" ${canCheck ? '' : 'disabled'}>查看 GitHub 发布</button>` : ''}
+          ${available?.installable ? `<button class="primary-button" type="button" data-update-action="install" ${canCheck ? '' : 'disabled'}>下载并安装</button>` : ''}
         </div>
       </div>
     </form>
     <p class="settings-status" role="status">${escape(updateError || updateState?.message || '')}</p>
-    ${available ? `<p class="settings-status">${escape(available.version)} 可用。安装后重启 Zettra。</p>${available.notes ? `<pre class="settings-hint" style="white-space:pre-wrap;overflow-wrap:anywhere">${escape(available.notes)}</pre>` : ''}` : ''}
+    ${available ? `<p class="settings-status">v${escape(available.version)} 可用${available.installable ? '。安装后重启 Zettra。' : '。'}</p>${available.notes ? `<pre class="settings-hint" style="white-space:pre-wrap;overflow-wrap:anywhere">${escape(available.notes)}</pre>` : ''}` : ''}
   </div>`;
 }
+function showUpdateSettings() {
+  open("general");
+  page.querySelector('#update-settings h2')?.focus();
+}
+
 function renderUpdates(force = false) {
+  const version = updateState?.available?.version;
+  updateLink.hidden = !version;
+  if (version) {
+    const label = "新版本 v" + version;
+    updateLink.querySelector('span').textContent = label;
+    updateLink.title = label;
+    updateLink.setAttribute('aria-label', label);
+  }
   const section = page.querySelector('#update-settings');
   if (page.hidden || !section || (!force && section.contains(document.activeElement) && document.activeElement.matches('input'))) return;
   section.outerHTML = updatePage();
@@ -85,7 +91,6 @@ async function runUpdate(action, payload = null) {
   renderUpdates(action !== 'status');
   try {
     updateState = await invoke('update_action', { action, payload });
-    if (action === 'configure') updateDraft = undefined;
   } catch (failure) {
     updateError = String(failure);
   } finally {
@@ -101,13 +106,13 @@ function generalPage() {
   return `<section class="settings-section"><div class="settings-row settings-appearance"><h2 id="appearance-heading">外观</h2><div id="pref-theme" class="theme-options" role="radiogroup" aria-labelledby="appearance-heading">${[["light", "浅色"], ["dark", "深色"], ["system", "跟随系统"]].map(([value, label]) => `<label class="theme-option"><input type="radio" name="pref-theme" value="${value}" ${(document.documentElement.dataset.themePreference || "light") === value ? "checked" : ""}><span>${label}</span></label>`).join("")}</div></div></section>
     <section class="settings-section"><div class="settings-row"><h2>后台运行</h2><label class="desktop-preference"><span>关闭窗口后继续运行</span><input type="checkbox" id="pref-background" ${window.AgentStudioDesktop?.preferences.background !== false ? 'checked' : ''} ${window.AgentStudioDesktop?.ready ? '' : 'disabled'}></label></div></section>
     ${updatePage()}
-    ${settingsDetails("settings-support", "诊断与开源许可", `<p class="settings-hint" role="status">${diagnostic ? escape(diagnostic.id + " · " + diagnostic.code + " · " + diagnostic.action + " · " + diagnostic.component) : "暂无连接诊断。"} </p><p class="settings-hint">Zettra 使用 Lody 开源 CLI 和其他第三方组件。</p><div class="settings-row-actions"><button type="button" class="secondary-button" data-license-folder="notices">桌面许可</button><button type="button" class="secondary-button" data-license-folder="runtime">运行时许可</button></div>`)}
+    ${settingsDetails("settings-support", "诊断与开源许可", `<p class="settings-hint" role="status">${diagnostic ? escape(diagnostic.id + " · " + diagnostic.code + " · " + diagnostic.action + " · " + diagnostic.component) : "暂无连接诊断。"} </p><div class="settings-row-actions"><button type="button" class="secondary-button" data-license-folder="notices">桌面许可</button><button type="button" class="secondary-button" data-license-folder="runtime">运行时许可</button></div>`)}
     ${status.warning ? '<p class="settings-warning" role="status">上次退出未确认完成，请核对最近修改。</p>' : ""}
     ${idleMessage ? `<p class="settings-hint" role="status">${escape(idleMessage)}</p>` : ""}`;
 }
 function projectsPage() {
-  return `<div class="settings-section"><h2>本地项目</h2><form id="engine-project-form" class="settings-form settings-project-form"><label class="settings-hint" for="engine-project-path">本地 Git 项目目录</label><div class="settings-inline-form"><input id="engine-project-path" name="path" required maxlength="2048" placeholder="D:\\Projects\\my-project" ${disabled()}><button type="submit" class="primary-button" ${disabled()}>添加项目</button></div></form></div>
-    <div class="settings-section"><h2>项目列表</h2><div class="engine-projects">${projects.length ? projects.map((project) => `<div class="settings-project"><strong>${escape(project.name)}</strong><span>${escape(project.path)}</span><div class="settings-row-actions"><button type="button" class="secondary-button" data-project-review="${escape(project.id)}">文件与差异</button><button type="button" class="secondary-button" data-project-context="${escape(project.id)}" aria-label="编辑${escape(project.name)}的共享资料">共享资料</button></div></div>`).join("") : '<p class="settings-empty">暂无项目</p>'}</div></div>
+  return `<section class="settings-section"><h2>本地项目</h2><form id="engine-project-form" class="settings-form settings-project-form"><label class="sr-only" for="engine-project-path">本地 Git 项目目录</label><div class="settings-inline-form"><input id="engine-project-path" name="path" required maxlength="2048" placeholder="输入本地 Git 项目路径" ${disabled()}><button type="submit" class="primary-button" ${disabled()}>添加项目</button></div></form>
+    <div class="engine-projects">${projects.length ? projects.map((project) => `<div class="settings-project"><strong>${escape(project.name)}</strong><span>${escape(project.path)}</span><div class="settings-row-actions"><button type="button" class="secondary-button" data-project-review="${escape(project.id)}">文件与差异</button><button type="button" class="secondary-button" data-project-context="${escape(project.id)}" aria-label="编辑${escape(project.name)}的共享资料">共享资料</button></div></div>`).join("") : '<p class="settings-empty">暂无项目</p>'}</div></section>
     ${archivedPage()}`;
 }
 function archivedPage() {
@@ -131,12 +136,16 @@ function backupMigrationFields() {
 }
 function backupPage() {
   const result = backupResult;
+  const compatibility = result?.restoreCompatible === false ? '资料格式暂不支持恢复'
+    : Array.isArray(result?.externalProjects) ? '可换机恢复，请确认外部工作区映射'
+    : result?.restoreCompatible || (result?.sameProfile && result?.sameRuntime) ? '资料格式兼容，可准备恢复副本'
+    : '来源资料尚未确认兼容';
   return `<div class="settings-section backup-section"><h2>加密资料备份</h2><p>保存 Zettra 的项目登记、私有对话、协作进度和托管工作区。原项目目录中的其他文件需另外备份。原生客户端的账号和配置绑定不随包导出。</p>
     <p class="settings-status">创建备份时会自动暂停后台服务并在完成后恢复。请妥善保管口令，软件不保存口令。</p>
     <form id="profile-backup-form" class="settings-form"><label class="dialog-field">备份文件完整路径<input name="file" value="${escape(backupDraft.file)}" required maxlength="4096" placeholder="D:\\Backups\\studio.asbackup" ${disabled()}></label><label class="dialog-field">备份口令<input name="password" type="password" autocomplete="off" required maxlength="1024" aria-describedby="backup-password-help" ${disabled()}></label><p id="backup-password-help" class="settings-status">至少8字节；创建时使用新的文件名，已有文件不会被覆盖。</p><div class="settings-row-actions"><button class="primary-button" type="submit" value="create" ${disabled() || status.state !== 'stopped' ? 'disabled' : ''}>创建备份</button><button class="secondary-button" type="submit" value="inspect" ${disabled()}>检查备份</button><button class="secondary-button" type="submit" value="prepare" ${disabled()}>准备恢复副本</button></div></form>
     ${backupMigrationFields()}
     <p class="settings-result" id="backup-result" role="status" aria-live="polite">${escape(backupMessage)}</p>
-    ${result && !result.referenceOnly ? `<details class="backup-details" id="backup-archive-details" ${backupDetailsOpen ? 'open' : ''}><summary>备份校验信息</summary><dl class="backup-summary"><dt>文件</dt><dd>${escape(result.file || backupDraft.file)}</dd><dt>校验摘要</dt><dd>${escape(result.sha256 || result.archiveSha256)}</dd><dt>内容</dt><dd>${escape(result.files)} 个文件 · ${escape(result.bytes)} 字节</dd>${Object.hasOwn(result, 'sameRuntime') ? `<dt>兼容检查</dt><dd>${Array.isArray(result.externalProjects) ? '可换机恢复，请确认外部工作区映射' : result.restoreCompatible && !result.sameRuntime ? '同资料位置，可从受支持的旧版准备恢复副本' : result.sameProfile && result.sameRuntime ? '同资料位置、同运行时' : '来源版本不受支持'}</dd>` : ''}${result.stagedProfile ? `<dt>暂存位置</dt><dd>${escape(result.stagedProfile)}</dd>` : ''}</dl></details>` : ''}</div>${result?.review ? `<div class="settings-section backup-section" id="backup-review"><h2>恢复副本清单</h2>${result.referenceOnly ? '<p class="settings-status">上次准备的副本，请重新读取以核对内容和已保存的安排。</p>' : `<dl class="backup-summary"><dt>保留对话</dt><dd>${escape(result.review.sessions)}</dd><dt>派发未确认的历史输入</dt><dd>${escape(result.review.pendingInputs)}</dd><dt>保留队列输入</dt><dd>${escape(result.review.queuedInputs)}</dd><dt>保留持续目标</dt><dd>${escape(result.review.goals)}</dd><dt>已暂停协作</dt><dd>${escape(result.review.pausedWorkflows)}</dd><dt>已暂停定时任务</dt><dd>${escape(result.review.pausedSchedules)}</dd></dl>`}<p class="settings-status">${result.review.unresolvedReferences ? `${escape(result.review.unresolvedReferences)} 处协作引用需要核对，旧工作不会自动续跑。` : ''}${result.review.goals ? '目标和原预算已保留，续接方式与预算仍待核对。' : ''}内容仅供核对；资料替换由下方“事务激活”整目录完成，旧输入的重发仍未开放。请保留备份与独立副本。</p>${restoredReviewPage()}</div>` : ''}${activationPage()}`;
+    ${result && !result.referenceOnly ? `<details class="backup-details" id="backup-archive-details" ${backupDetailsOpen ? 'open' : ''}><summary>备份校验信息</summary><dl class="backup-summary"><dt>文件</dt><dd>${escape(result.file || backupDraft.file)}</dd><dt>校验摘要</dt><dd>${escape(result.sha256 || result.archiveSha256)}</dd><dt>内容</dt><dd>${escape(result.files)} 个文件 · ${escape(result.bytes)} 字节</dd>${Object.hasOwn(result, 'sameRuntime') ? `<dt>兼容检查</dt><dd>${escape(compatibility)}</dd>` : ''}${result.stagedProfile ? `<dt>暂存位置</dt><dd>${escape(result.stagedProfile)}</dd>` : ''}</dl></details>` : ''}</div>${result?.review ? `<div class="settings-section backup-section" id="backup-review"><h2>恢复副本清单</h2>${result.referenceOnly ? '<p class="settings-status">上次准备的副本，请重新读取以核对内容和已保存的安排。</p>' : `<dl class="backup-summary"><dt>保留对话</dt><dd>${escape(result.review.sessions)}</dd><dt>派发未确认的历史输入</dt><dd>${escape(result.review.pendingInputs)}</dd><dt>保留队列输入</dt><dd>${escape(result.review.queuedInputs)}</dd><dt>保留持续目标</dt><dd>${escape(result.review.goals)}</dd><dt>已暂停协作</dt><dd>${escape(result.review.pausedWorkflows)}</dd><dt>已暂停定时任务</dt><dd>${escape(result.review.pausedSchedules)}</dd></dl>`}<p class="settings-status">${result.review.unresolvedReferences ? `${escape(result.review.unresolvedReferences)} 处协作引用需要核对，旧工作不会自动续跑。` : ''}${result.review.goals ? '目标和原预算已保留，续接方式与预算仍待核对。' : ''}内容仅供核对；资料替换由下方“事务激活”整目录完成，旧输入的重发仍未开放。请保留备份与独立副本。</p>${restoredReviewPage()}</div>` : ''}${activationPage()}`;
 }
 
 
@@ -261,7 +270,11 @@ async function maintainBackup(action, file, password, migrate = false) {
       if (action === 'prepare' && (!/^agent-studio-archive-[A-Za-z0-9]{6}$/.test(result?.copyId || '') || !/^[a-f0-9-]{36}$/i.test(result?.restorationId || '') || result?.activationAllowed !== false || result?.executionPreparationComplete !== false || result?.review?.verified !== true || result.review.executionAllowed !== false || ['sessions','pendingInputs','queuedInputs','goals','pausedWorkflows','unresolvedReferences','pausedSchedules','retiredOperations'].some(key => !Number.isSafeInteger(result.review[key]) || result.review[key] < 0))) throw new Error('恢复准备结果无法确认，请保留备份和独立副本后重试');
       backupResult = { ...result, file }; backupDetailsOpen = action !== 'prepare';
       if(action==='prepare')try{localStorage.setItem('agent-studio-restore-copy-v1',JSON.stringify({version:1,copyId:result.copyId,restorationId:result.restorationId,sessions:result.review.sessions}));}catch{}
-      backupMessage = ({ create: '加密备份已完成。', inspect: '归档验证通过，当前资料未替换。', prepare: '恢复副本准备完成，旧任务已暂停；当前资料未替换。' })[action];
+      backupMessage = ({
+        create: '加密备份已完成。',
+        inspect: result?.restoreCompatible === false ? '备份文件校验通过，当前版本暂不支持此资料格式。' : '归档验证通过，当前资料未替换。',
+        prepare: '恢复副本准备完成，旧任务已暂停；当前资料未替换。',
+      })[action];
     } catch (failure) { error = String(failure); backupMessage = '操作未完成，请保留原资料及现有备份文件。'; }
     finally { request.password = ''; backupAction = undefined; backupWork = undefined; render(); if (resume) void perform('start'); }
   })();
@@ -341,10 +354,10 @@ function extensionsPage() {
 // so burst coalescing is deliberately NOT applied here.
 // Keep the panel shell mounted and update the tab body only when its markup changes.
 let shellReady = false, lastTabContent = null;
-let entranceTimer;
+let settingsOpener;
 function ensureShell() {
   if (shellReady && page.querySelector(".settings-panel")) return;
-  page.innerHTML = `<div class="settings-panel"><button class="icon-button settings-close" data-engine="close" aria-label="关闭设置" title="关闭设置"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button><aside class="settings-navigation"><p class="settings-nav-title">设置</p><nav aria-label="设置分类">${Object.entries(labels).map(([id, name]) => `<button data-settings-tab="${id}">${navIcons[id] || ""}<span>${name}</span></button>`).join("")}</nav></aside><div class="settings-scroll" id="settings-scroll"></div></div>`;
+  page.innerHTML = `<div class="settings-panel"><header class="settings-navigation"><div class="settings-topline"><h1 id="settings-title">设置</h1><button type="button" class="icon-button settings-close" data-engine="close" aria-label="关闭设置" title="关闭设置"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div><nav aria-label="设置分类">${Object.entries(labels).map(([id, name]) => `<button type="button" data-settings-tab="${id}">${name}</button>`).join("")}</nav></header><div class="settings-scroll" id="settings-scroll"></div></div>`;
   shellReady = true;
   lastTabContent = null;
 }
@@ -365,7 +378,7 @@ function render() {
   }
   const content = `${error ? `<p class="settings-error" role="alert">${escape(error)}</p>` : ""}${({ general: generalPage, agents: agentsPage, projects: projectsPage, backup: backupPage })[tab]()}`;
   if (body && content !== lastTabContent) {
-    body.innerHTML = `<header class="settings-heading"><h1>${labels[tab]}</h1></header>${content}`;
+    body.innerHTML = content;
     lastTabContent = content;
     body.scrollTop = scroll || 0;
     const replacement = focus?.id ? document.getElementById(focus.id) : focus?.form?.id && document.getElementById(focus.form.id)?.elements.namedItem(focus.name);
@@ -446,7 +459,8 @@ async function perform(action, payload, connectionKey) {
       render();
       const probe = await request('chatRefresh', { configId: result.id, force: true });
       if (generation !== engineGeneration) return;
-      if (probe.error) throw new Error(probe.error);
+      window.dispatchEvent(new CustomEvent('agent-studio:agent-probe', { detail: { id: result.id, probe } }));
+      if (probe.error && !probe.authRequired) throw new Error(probe.error);
       if (probe.authRequired) {
         connectionStates.set(key, '需要登录');
         agentMessage = `已添加 ${result.name}。请先在原软件完成登录，再点击检测连接。`;
@@ -493,17 +507,19 @@ async function perform(action, payload, connectionKey) {
 }
 function open(section = "general") {
   tab = labels[section] ? section : tabAlias[section] || "general";
-  if (page.hidden) {
+  const opening = page.hidden;
+  if (opening) {
+    settingsOpener = document.activeElement;
     window.AgentStudioCollaboration?.close();
-    window.AgentStudioSchedules?.close();
-    window.AgentStudioNotices?.close();
     page.hidden = false;
     document.documentElement.classList.add("settings-open");
-    page.classList.add("entering");
-    entranceTimer = setTimeout(() => page.classList.remove("entering"), 240);
     button.classList.add("active");
   }
   render();
+  if (opening) {
+    page.showModal();
+    page.querySelector('[aria-current="page"]').focus();
+  }
   if (tab === "general") void runUpdate("status");
 
   if (status.state !== 'ready' && !['general', 'backup', 'archives'].includes(tab)) {
@@ -517,12 +533,16 @@ function open(section = "general") {
   if (tab === "agents") { void loadSources(); void loadDirectory(); }
 }
 function close() {
-  clearTimeout(entranceTimer);
-  page.classList.remove("entering");
+  if (page.hidden) return;
+  page.close();
   page.hidden = true;
   document.documentElement.classList.remove("settings-open");
   button.classList.remove("active");
+  const restore = settingsOpener?.getClientRects().length && settingsOpener !== document.body && !settingsOpener.disabled ? settingsOpener : button;
+  settingsOpener = undefined;
+  restore.focus({ preventScroll: true });
 }
+page.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
 async function openMagpieProviders() {
   if (magpieOpening) return;
   magpieOpening = true; magpieManagementMessage = '正在打开 Magpie 的提供商页…'; render();
@@ -543,7 +563,7 @@ page.addEventListener("click", (event) => {
     return;
   }
   const update = event.target.closest('[data-update-action]');
-  if (update) { if (!updateDraft) void runUpdate(update.dataset.updateAction); return; }
+  if (update) { void runUpdate(update.dataset.updateAction); return; }
   if (event.target.closest('[data-magpie-providers]')) { void openMagpieProviders(); return; }
   const archived = event.target.closest("[data-archive-restore]");
   if (archived) { void window.AgentStudioArchives.restore(archived.dataset.archiveRestore).catch(() => {}); return; }
@@ -578,8 +598,10 @@ page.addEventListener("click", (event) => {
 page.addEventListener("submit", (event) => {
   event.preventDefault();
   if (event.target.id === 'update-settings-form') {
-    const { endpoint, automatic } = event.target.elements;
-    void runUpdate('configure', { endpoint: endpoint?.value.trim() ?? '', automatic: automatic?.checked ?? true });
+    if (updateState) void runUpdate('configure', {
+      endpoint: updateState.endpoint,
+      automatic: event.target.elements.automatic.checked,
+    });
     return;
   }
   if (working || backupWork) return;
@@ -613,12 +635,6 @@ page.addEventListener("submit", (event) => {
 });
 page.addEventListener("input", (event) => {
   const field = event.target;
-  if (field.form?.id === 'update-settings-form') {
-    const { endpoint, automatic } = field.form.elements;
-    updateDraft = { endpoint: endpoint?.value ?? '', automatic: automatic?.checked ?? true };
-    field.form.querySelectorAll('[data-update-action]').forEach(button => { button.disabled = true; });
-    return;
-  }
   if(field.form?.id==='restore-decision-form'&&field.name==='budget'){restoreDecisionDraft.budget=field.value;restoreDecisionRequest=undefined;}
   if (field.form?.id === 'profile-backup-form' && field.name === 'file') backupDraft.file = field.value;
   if (field.form?.id === 'profile-backup-form' && field.name.startsWith('migration-') && migrationPlan) migrationPlan.paths[Number(field.name.slice(10))] = field.value;
@@ -631,6 +647,10 @@ page.addEventListener("input", (event) => {
 });
 page.addEventListener('toggle',event=>{if(!event.target.isConnected)return;if(event.target.id==='restore-review-details')restoreReviewOpen=event.target.open;if(event.target.id==='backup-archive-details')backupDetailsOpen=event.target.open;},true);
 page.addEventListener("change", (event) => {
+  if (event.target.form?.id === 'update-settings-form' && event.target.name === 'automatic') {
+    event.target.form.requestSubmit();
+    return;
+  }
   if(event.target.form?.id==='restore-decision-form'){const field=event.target;restoreDecisionRequest=undefined;if(field.name==='choice'){restoreDecisionDraft={choice:field.value,budgetMode:'',budget:'',acknowledge:false};render();}else if(field.name==='budgetMode'){restoreDecisionDraft.budgetMode=field.value;restoreDecisionDraft.budget='';render();}else if(field.name==='acknowledge')restoreDecisionDraft.acknowledge=field.checked;return;}
   if(event.target.id==='restore-session'){if(event.target.value)void reviewRestore({offset:restoreSessions?.offset||0,sessionId:event.target.value});else{restoreRecord=undefined;restoreSelection={};render();}return;}
   if(event.target.id==='restore-field'){void reviewRestore({...restoreSelection,field:event.target.value,textOffset:0});return;}
@@ -696,10 +716,14 @@ window.addEventListener('agent-studio:automatic-agents', ({ detail }) => {
 render();
 
 window.addEventListener("agent-studio:desktop-preferences", render);
-void window.__TAURI__.event?.listen?.('zettra:update', ({ payload }) => {
+updateLink.addEventListener('click', showUpdateSettings);
+void window.__TAURI__.event?.listen?.('desktop:open-notice', ({ payload }) => {
+  if (payload?.kind === 'update') showUpdateSettings();
+}).catch(() => {});
+void Promise.resolve(window.__TAURI__.event?.listen?.('zettra:update', ({ payload }) => {
   updateState = payload;
   updateError = '';
   renderUpdates();
-}).catch(() => {});
+})).catch(() => {}).then(() => runUpdate('status'));
 window.addEventListener("zettra:archives", () => { if (!page.hidden && tab === "projects") render(); });
 window.addEventListener("agent-studio:projects", ({ detail }) => { projects = detail; if (!page.hidden && tab === 'projects') render(); });

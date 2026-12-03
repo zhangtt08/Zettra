@@ -8,6 +8,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {readBackupArchive,writeBackupArchive} from '../runtime/backup-archive.mjs';
 
 // Source must be an earlier Zettra release runtime with known CLI digests.
 const [old,next,parent]=process.argv.slice(2);
@@ -21,10 +22,17 @@ const releases = {
   '1.13.30': ['06cf3bf05f9925dd99fba451949a1db8a5f947ed0f599348a6acf72d585057b7', '7269117c80abdb4c33637a3290fe4f2dc90de122a24e7326d62fc4a4bcd0ba06'],
   '1.13.31': ['2d15befbcf3d0ba87917c93e48acc423bd4cba9ca3a219b734c44c6b37f5a521', '9092dbb2d6d5a1c29eb2cf52444cb1a69372216c482930d3661440f0b4ace3b8'],
   '1.13.55': ['6dadc0e627f17fcf5e3158d4fbd310d7666d5502db344069aa9bd02edaaae625', '887f58e3b342f1484759c0f70a263ab5b1c2af88e1fdc6633888403b2c77ed6a', 'e00050ddd4d37c811621b94a5feee4068b8d4787dfba8ec7544409592a1cfe9c'],
+  '1.13.71–73': ['5a0cf78437ac0b89d1fdbb49df9c0541052931f073be0d3dc55ed9f033bbc423', '64a0d901ddf28d2207c095b167a11c5c1e4795f13048a75a96631ea9bf925c87', 'dd04db296957655f3ab399f01a9587d8ec0c361b8a471cb74011474d5623de2d'],
+  '1.13.74': ['e94df2abf57da68e61812b4cecaa257fafe90abf724c6bad3d12fe317e97a734', '48b97e1f56416c0afcc8210e27c2636f013dae6bac5130394396ac1339760c17', 'dd04db296957655f3ab399f01a9587d8ec0c361b8a471cb74011474d5623de2d'],
+  '1.13.75': ['5ac250fa158cc4ab6fcb43d0bf0f716e3cedc13bd860b7d28db60b99c4257463', '0135552a6b8ad4e9e452dca93bad31986ba9edcb607614c94a1a2af0fc3e0bd9', 'dd04db296957655f3ab399f01a9587d8ec0c361b8a471cb74011474d5623de2d'],
+  '1.13.76': ['d948f34fcee452cd736f9416e590be522a6591af6d9317a2f899e6e5cdb17ba6', '72690fe7e33867d51b30008bcdd0e6dccb241bde79e93ea355ad34599af58c59', 'dd04db296957655f3ab399f01a9587d8ec0c361b8a471cb74011474d5623de2d'],
+  '1.13.79–80': ['8d992714f3e218477e60ce1ed479c39d8fb04c5951540166aa5c2de88f46afea', '5008f9b095bd1c7f73a2b6bfef56018c1dd021b3310cf795fd8c1fdccc0f870a', 'dd04db296957655f3ab399f01a9587d8ec0c361b8a471cb74011474d5623de2d', '392fe96b7035b23a70545c22e6dade907957c263e6cdc7f19eef32529c1f1af0'],
+  '1.13.77–78': ['8d992714f3e218477e60ce1ed479c39d8fb04c5951540166aa5c2de88f46afea', '5008f9b095bd1c7f73a2b6bfef56018c1dd021b3310cf795fd8c1fdccc0f870a', 'dd04db296957655f3ab399f01a9587d8ec0c361b8a471cb74011474d5623de2d'],
 };
-const sourceVersion = Object.entries(releases).find(([, [cli, client, bridge]]) =>
+const sourceVersion = Object.entries(releases).find(([, [cli, client, bridge, backup]]) =>
   cli === sourceSha256['cli/index.js'] && client === sourceSha256['cli/agent-studio-client.js'] &&
-  (!bridge || bridge === sourceSha256['bridge.mjs']))?.[0];
+  (!bridge || bridge === sourceSha256['bridge.mjs']) &&
+  (!backup || backup === sourceSha256['profile-backup.mjs']))?.[0];
 assert.ok(sourceVersion, 'Source CLI and desktop SDK must match a recorded released build');
 assert.notDeepEqual(targetSha256, sourceSha256, 'Use a distinct target runtime');
 const fixture=await mkdtemp(path.join(parent,'studio-context-graph-'));
@@ -95,6 +103,10 @@ try{
 }finally{await oldOwner.close();}
 const prompts=await readFile(capture,'utf8');assert.equal(prompts.trim().split('\n').length,4);
 const created=await maintenance(old,{action:'create',destination:archive});assert.equal(created.worktrees,3);
+const decoded=await readBackupArchive({source:archive,password});
+const sourceDataVersion=decoded.manifest.metadata.profileDataVersion;
+await decoded.cleanup();
+assert.equal(sourceDataVersion,process.argv.includes('--versioned')?1:undefined);
 checks.push(`released v${sourceVersion} archived a local ACP conversation and a completed parallel task with three managed worktrees`);
 await writeFile(sentinel,'CURRENT_LOCAL_CONTENT');
 const preview=await maintenance(next,{action:'inspect',source:archive});
@@ -169,7 +181,30 @@ if(process.argv.includes('--migrate')){
   assert.equal(await readFile(receiverSentinel,'utf8'),'RECEIVER_ORIGINAL_CONTENT');
   checks.push('explicit mappings restore external and managed projects to a separate profile, retire historical Agent bindings, and roll back without replay');
 }
+if(sourceDataVersion!==undefined){
+  const fresh=path.join(fixture,'current.asbackup');
+  await maintenance(next,{action:'create',destination:fresh});
+  const verified=await readBackupArchive({source:fresh,password});
+  try{
+    const metadata=verified.manifest.metadata;
+    assert.equal(metadata.profileDataVersion,1);
+    for(const [name,fields,expectedSameRuntime] of [
+      ['unknown-version',{profileDataVersion:2},true],
+      ['invalid-version',{profileDataVersion:null},true],
+      ['unknown-legacy',{profileDataVersion:undefined,runtimeDigest:'0'.repeat(64)},false],
+    ]){
+      const invalid=path.join(fixture,name+'.asbackup');
+      await writeBackupArchive({destination:invalid,password,files:[{path:'data/migration-sentinel.txt',source:sentinel}],metadata:{...metadata,...fields,git:{repos:[],worktrees:[]}}});
+      const inspection=await maintenance(next,{action:'inspect',source:invalid});
+      assert.equal(inspection.sameRuntime,expectedSameRuntime);
+      assert.equal(inspection.restoreCompatible,false);
+      await assert.rejects(maintenance(next,{action:'prepare-summary',source:invalid}),/资料格式尚未支持恢复/);
+      assert.equal(await readFile(sentinel,'utf8'),'CURRENT_LOCAL_CONTENT');
+    }
+  }finally{await verified.cleanup();}
+  checks.push('authenticated unknown or null data versions and unverified legacy digests are rejected before staging; a matching runtime cannot override the data version');
+}
 assert.deepEqual(await hashes(old),sourceSha256);
 assert.deepEqual(await hashes(next),targetSha256);
-const report={ok:true,checks,fixture,sourceVersion,sourceSha256,targetSha256,archiveSha256:created.sha256};
+const report={ok:true,checks,fixture,sourceVersion,sourceDataVersion,sourceSha256,targetSha256,archiveSha256:created.sha256};
 await writeFile(path.join(fixture,'verification.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));

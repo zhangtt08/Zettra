@@ -2,20 +2,31 @@
 // elements stay in the DOM as the source of truth (options, value, disabled,
 // change listeners all keep working); only the button and themed popup are
 // interactive. A label would also activate the native WebView2 select.
-//
-// The model pill additionally carries a two-level cascade: clicking it first opens a
-// two-row panel (模型 / 推理等级), and each row swaps the panel for that row's
-// submenu. Rows point at hidden <select> elements via data-cascade JSON.
 function renderValue(select) {
   const pill = select.closest(".picker-select");
   if (!pill) return;
   const trigger = pill.querySelector(".picker-trigger");
   const label = trigger.querySelector(".picker-value");
   const option = select.selectedOptions[0];
+  const agent = pill.querySelector("#agent-picker");
+  if (agent) {
+    const model = pill.querySelector("#model-picker");
+    const connection = agent.selectedOptions[0];
+    const agentLabel = connectionGroup(connection)?.label || connection?.textContent || "选择 Agent";
+    const modelLabel = model.selectedOptions[0]?.textContent || "";
+    trigger.querySelector(".picker-agent").textContent = agentLabel;
+    label.textContent = modelLabel;
+    label.hidden = !connection?.value;
+    trigger.disabled = agent.disabled && model.disabled;
+    trigger.title = [connection?.textContent || agentLabel, !label.hidden && modelLabel].filter(Boolean).join(" · ");
+    trigger.setAttribute("aria-label", "选择 Agent 和模型 · " + trigger.title);
+    const agentRow = pill.querySelector("[data-picker-agent]");
+    if (agentRow) agentRow.querySelector(".picker-menu-row-value").textContent = agentLabel;
+    return;
+  }
   label.textContent = connectionGroup(option)?.label || option?.textContent || "";
   trigger.disabled = select.disabled;
   trigger.setAttribute("aria-label", [select.getAttribute("aria-label"), option?.textContent || label.textContent].filter(Boolean).join(" · "));
-  if (select.id === "agent-picker") trigger.title = option?.value ? option.textContent : "选择下一条消息使用的 Agent";
   pill.classList.toggle("picker-empty", !option || !option.value);
 }
 
@@ -27,8 +38,7 @@ function effortLabel(value) {
   return effortLabels.get(value) ?? value;
 }
 
-function addModelRefresh(menu, pill) {
-  if (!pill.classList.contains("model-pill")) return;
+function addModelRefresh(menu) {
   const source = document.querySelector("#refresh-models");
   const button = document.createElement("button");
   button.type = "button";
@@ -58,7 +68,7 @@ function openMenu(pill, menu) {
   pill.querySelector(".picker-trigger").setAttribute("aria-expanded", "true");
 }
 
-const selectableItems = ".picker-menu-item:not([hidden]):not(:disabled), .picker-menu-row:not(:disabled)";
+const selectableItems = ":is(.picker-menu-item,.picker-menu-row):not([hidden]):not(:disabled)";
 
 function navigateMenu(menu, event) {
   if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -68,6 +78,14 @@ function navigateMenu(menu, event) {
   const items = [...menu.querySelectorAll(selectableItems)];
   const index = items.indexOf(target);
   if (!items.length || (!moving && index < 0)) return;
+  if (key === "ArrowDown" && target.matches(".picker-menu-search")) {
+    const firstMatch = menu.querySelector(`.picker-menu-choices ${selectableItems}`);
+    if (firstMatch) {
+      event.preventDefault();
+      firstMatch.focus();
+      return;
+    }
+  }
   const last = items.length - 1;
   const next = key === "Home" ? 0 : key === "End" ? last
     : key === "ArrowDown" ? (index + 1) % items.length : index <= 0 ? last : index - 1;
@@ -100,6 +118,7 @@ function pickerItem(label, value) {
   const text = document.createElement("span");
   text.className = "picker-menu-item-label";
   text.textContent = label;
+  text.title = label;
   const marker = document.createElement("span");
   marker.className = "picker-menu-item-check";
   marker.textContent = "✓";
@@ -114,6 +133,8 @@ function buildMenu(select, pill, opts = {}) {
   if (opts.connections && !group) opts = {};
   const menu = document.createElement("div");
   menu.className = "picker-menu";
+  const isModelMenu = select.id === "model-picker";
+  if (isModelMenu) menu.classList.add("picker-menu-model");
   if (select.id === "agent-picker") menu.classList.add("picker-menu-agents");
   menu.pickerSelect = select;
   menu.pickerOptions = opts;
@@ -122,26 +143,44 @@ function buildMenu(select, pill, opts = {}) {
     const back = document.createElement("button");
     back.type = "button";
     back.className = "picker-menu-back";
-    back.textContent = group ? `‹ ${group.label}` : "‹ 模型与推理等级";
+    back.textContent = group ? `‹ ${group.label}` : "‹ 返回模型";
     if (group) back.setAttribute("aria-label", "返回 Agent 列表");
     back.addEventListener("click", (event) => {
       event.stopPropagation();
-      if (group) buildMenu(select, pill, { focusedValue: `connections:${group.label}`, query: opts.parentQuery });
+      if (group) buildMenu(select, pill, { ...opts, connections: undefined, focusedValue: `connections:${group.label}`, query: opts.parentQuery });
       else opts.back();
     });
     menu.append(back);
   }
+  if (isModelMenu) {
+    const agentRow = document.createElement("button");
+    agentRow.type = "button";
+    agentRow.className = "picker-menu-row picker-menu-agent";
+    agentRow.dataset.pickerAgent = "";
+    agentRow.innerHTML = '<span>Agent</span><span class="picker-menu-row-value"></span><span class="picker-menu-row-chevron" aria-hidden="true">›</span>';
+    agentRow.querySelector(".picker-menu-row-value").textContent = pill.querySelector(".picker-agent").textContent;
+    agentRow.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openComposerPicker("agent", {
+        query: menu.querySelector(".picker-menu-search").value,
+        scrollTop: choices.scrollTop,
+        focusAgent: true,
+      });
+    });
+    menu.append(agentRow);
+  }
   const choices = document.createElement("div");
+  choices.className = "picker-menu-choices";
   choices.setAttribute("role", "listbox");
   choices.setAttribute("aria-label", group ? `${group.label} 的连接` : select.getAttribute("aria-label") || "选项");
   // Search is shared by the model menu and any long list.
   let focusTarget;
-  if ((group?.children.length ?? select.options.length) > 8 || opts.placeholder) {
+  if (isModelMenu || (group?.children.length ?? select.options.length) > 8) {
     const search = document.createElement("input");
     search.type = "search";
     search.className = "picker-menu-search";
-    search.placeholder = opts.placeholder || "搜索…";
-    search.setAttribute("aria-label", "搜索选项");
+    search.placeholder = isModelMenu ? "搜索模型…" : "搜索…";
+    search.setAttribute("aria-label", isModelMenu ? "搜索模型" : "搜索选项");
     menu.append(search);
     search.value = opts.query || "";
     if (opts.focusSearch !== false) focusTarget = search;
@@ -180,7 +219,7 @@ function buildMenu(select, pill, opts = {}) {
         syncSelection(item, select);
         item.addEventListener("click", (event) => {
           event.stopPropagation();
-          buildMenu(select, pill, { connections: node.label, parentQuery: menu.querySelector(".picker-menu-search")?.value });
+          buildMenu(select, pill, { back: opts.back, connections: node.label, parentQuery: menu.querySelector(".picker-menu-search")?.value });
         });
         choices.append(item);
         continue;
@@ -219,66 +258,62 @@ function buildMenu(select, pill, opts = {}) {
   empty.hidden = true;
   menu.append(empty);
   menu.querySelector(".picker-menu-search")?.dispatchEvent(new Event("input"));
-  if (!opts.effort) addModelRefresh(menu, pill);
+  if (isModelMenu) {
+    const reasoning = document.createElement("button");
+    reasoning.type = "button";
+    reasoning.className = "picker-menu-row";
+    reasoning.dataset.pickerReasoning = "";
+    reasoning.innerHTML = '<span>推理等级</span><span class="picker-menu-row-value"></span><span class="picker-menu-row-chevron" aria-hidden="true">›</span>';
+    reasoning.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const effort = document.querySelector("#effort-select");
+      if (!effort) return;
+      const previous = { query: menu.querySelector(".picker-menu-search").value, scrollTop: choices.scrollTop, focusReasoning: true };
+      buildMenu(effort, pill, { effort: true, back: () => buildMenu(select, pill, previous) });
+    });
+    menu.append(reasoning);
+    syncReasoning(reasoning);
+    addModelRefresh(menu);
+  }
+  if (select.id === "project-picker") {
+    const manage = document.createElement("button");
+    manage.type = "button";
+    manage.className = "picker-menu-footer";
+    manage.textContent = "管理工作区";
+    manage.addEventListener("click", () => {
+      closeMenus();
+      window.AgentStudioRuntime.open("projects");
+    });
+    menu.append(manage);
+  }
   openMenu(pill, menu);
-  menu.scrollTop = opts.scrollTop || 0;
-  if (opts.focusedValue !== undefined) {
-    const row = [...choices.querySelectorAll(selectableItems)].find((item) => item.dataset.value === opts.focusedValue);
+  const scrollArea = isModelMenu ? choices : menu;
+  scrollArea.scrollTop = opts.scrollTop || 0;
+  if (opts.focusAgent || opts.focusReasoning || opts.focusedValue !== undefined) {
+    const row = opts.focusAgent ? menu.querySelector("[data-picker-agent]")
+      : opts.focusReasoning ? menu.querySelector("[data-picker-reasoning]:not([hidden])")
+      : [...choices.querySelectorAll(selectableItems)].find((item) => item.dataset.value === opts.focusedValue);
     (row || menu.querySelector(".picker-menu-search") || pill.querySelector(".picker-trigger"))?.focus({ preventScroll: true });
   } else if (opts.focusSearch !== false) {
     (focusTarget || choices.querySelector(".picker-menu-item.selected:not(:disabled)") || choices.querySelector(selectableItems))?.focus();
   }
 }
 
-// Cascade panel: one row per data-cascade entry. The 推理等级 row hides
-// itself when the active agent exposes no effort ladder (single empty option).
-function buildCascadeMenu(pill, select, focusSelect) {
-  closeMenus();
-  let rows;
-  try { rows = JSON.parse(pill.dataset.cascade || "[]"); } catch { rows = []; }
-  const menu = document.createElement("div");
-  menu.className = "picker-menu picker-menu-cascade";
-  menu.setAttribute("role", "group");
-  menu.setAttribute("aria-label", "模型与推理等级");
-  menu.addEventListener("keydown", (event) => navigateMenu(menu, event));
-  menu.pickerCascade = true;
-  for (const row of rows) {
-    const target = row.select ? document.querySelector(row.select) : null;
-    if (!target) continue;
-    if (row.effort && target.options.length <= 1) continue;
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "picker-menu-row";
-    item.dataset.menuTarget = target.id;
-    const label = document.createElement("span");
-    label.className = "picker-menu-row-label";
-    label.textContent = row.label || "";
-    const value = document.createElement("span");
-    value.className = "picker-menu-row-value";
-    if (row.effort) value.dataset.effortValue = "";
-    value.textContent = row.effort
-      ? effortLabel(target.value)
-      : (target.closest(".picker-select")?.querySelector(".picker-value")?.textContent || "");
-    const chevron = document.createElement("span");
-    chevron.className = "picker-menu-row-chevron";
-    chevron.textContent = "›";
-    item.append(label, value, chevron);
-    item.addEventListener("click", (event) => {
-      // buildMenu swaps the panel in place; stop the click from bubbling to
-      // the document closer, which would see a detached target (this row is
-      // removed by the swap) and instantly close the fresh submenu.
-      event.stopPropagation();
-      buildMenu(target, pill, {
-        placeholder: row.placeholder, effort: row.effort,
-        back: () => buildCascadeMenu(pill, select, target.id),
-      });
-    });
-    menu.append(item);
-  }
-  if (!menu.children.length) { buildMenu(select, pill); return; }
-  openMenu(pill, menu);
-  const rowsToFocus = [...menu.querySelectorAll(".picker-menu-row")];
-  (rowsToFocus.find((row) => row.dataset.menuTarget === focusSelect) || rowsToFocus[0])?.focus({ preventScroll: true });
+export function openComposerPicker(kind, modelOptions) {
+  const pill = document.querySelector(".model-pill");
+  const model = pill.querySelector("#model-picker");
+  const openModels = () => {
+    buildMenu(model, pill, modelOptions);
+    document.dispatchEvent(new Event("zettra:model-picker-open"));
+  };
+  if (kind === "agent") buildMenu(pill.querySelector("#agent-picker"), pill, { back: openModels });
+  else openModels();
+}
+
+function syncReasoning(row, effort = document.querySelector("#effort-select")) {
+  row.hidden = !effort || effort.options.length <= 1;
+  if (!row.hidden) row.querySelector(".picker-menu-row-value").textContent = effortLabel(effort.value);
+  else if (document.activeElement === row) row.closest(".picker-menu").querySelector(".picker-menu-search")?.focus();
 }
 
 function closeMenus(restoreFocus = false) {
@@ -294,56 +329,55 @@ function closeMenus(restoreFocus = false) {
 export function installPickerMenus() {
   const pills = document.querySelectorAll(".picker-select");
   for (const pill of pills) {
-    const select = pill.querySelector("select");
+    const selects = [...pill.querySelectorAll(":scope > select")];
+    const select = selects[0];
     if (!select || pill.dataset.pickerMenu) continue;
     pill.dataset.pickerMenu = "installed";
     const trigger = pill.querySelector(".picker-trigger");
     const refresh = () => renderValue(select);
-    const sync = () => {
+    const sync = (source) => {
       refresh();
       const menu = pill.querySelector(".picker-menu");
       if (!menu) return;
       syncModelRefresh(menu);
-      if (menu.pickerCascade) {
-        const row = menu.querySelector(".picker-menu-row-value");
-        if (row) row.textContent = pill.querySelector(".picker-value").textContent;
-      }
-      if (menu.pickerSelect === select) for (const item of menu.querySelectorAll(".picker-menu-item")) syncSelection(item, select);
+      if (menu.pickerSelect === source) for (const item of menu.querySelectorAll(".picker-menu-item")) syncSelection(item, source);
     };
     refresh();
-    select.addEventListener("change", sync);
-    select.addEventListener("zettra:picker-sync", sync);
-    new MutationObserver(() => {
-      sync();
-      const menu = pill.querySelector(".picker-menu");
-      if (menu?.pickerSelect !== select) return;
-      const search = menu.querySelector(".picker-menu-search");
-      const focused = menu.contains(document.activeElement) ? document.activeElement : null;
-      buildMenu(select, pill, {
-        ...menu.pickerOptions, query: search?.value, scrollTop: menu.scrollTop,
-        focusSearch: Boolean(focused && focused === search), focusedValue: focused?.dataset.value,
-      });
-    }).observe(select, { childList: true });
+    for (const source of selects) {
+      source.addEventListener("change", () => sync(source));
+      source.addEventListener("zettra:picker-sync", () => sync(source));
+      new MutationObserver(() => {
+        sync(source);
+        const menu = pill.querySelector(".picker-menu");
+        if (menu?.pickerSelect !== source) return;
+        const search = menu.querySelector(".picker-menu-search");
+        const focused = menu.contains(document.activeElement) ? document.activeElement : null;
+        buildMenu(source, pill, {
+          ...menu.pickerOptions, query: search?.value, scrollTop: (menu.querySelector(".picker-menu-model > .picker-menu-choices") || menu).scrollTop,
+          focusAgent: focused?.hasAttribute("data-picker-agent"),
+          focusReasoning: focused?.hasAttribute("data-picker-reasoning"),
+          focusSearch: Boolean(focused && focused === search), focusedValue: focused?.dataset.value,
+        });
+      }).observe(source, { childList: true });
+    }
     // Reasoning chip beside the model name (hidden when no ladder exists).
-    if (pill.dataset.effortChip) {
+    if (pill.classList.contains("model-pill")) {
       const chip = document.createElement("span");
       chip.className = "picker-effort";
       chip.hidden = true;
       const chevron = pill.querySelector(".picker-chevron");
       if (chevron) chevron.before(chip); else trigger.append(chip);
       const syncChip = () => {
-        const effort = document.querySelector(pill.dataset.effortChip);
+        const effort = document.querySelector("#effort-select");
         const on = effort && effort.options.length > 1;
-        chip.hidden = !on;
+        chip.hidden = !on || !effort.value;
         if (on) chip.textContent = effortLabel(effort.value);
         const menu = pill.querySelector(".picker-menu");
-        if (menu?.pickerCascade) {
-          const effortValue = menu.querySelector("[data-effort-value]");
-          if (Boolean(effortValue) !== Boolean(on)) buildCascadeMenu(pill, select);
-          else if (on) effortValue.textContent = effortLabel(effort.value);
-        } else if (menu?.pickerOptions?.effort && menu.pickerSelect !== effort) {
+        const reasoning = menu?.querySelector("[data-picker-reasoning]");
+        if (reasoning) syncReasoning(reasoning, effort);
+        else if (menu?.pickerOptions?.effort && menu.pickerSelect !== effort) {
           if (on) buildMenu(effort, pill, menu.pickerOptions);
-          else buildCascadeMenu(pill, select);
+          else menu.pickerOptions.back();
         }
       };
       syncChip();
@@ -352,16 +386,15 @@ export function installPickerMenus() {
       const host = document.querySelector("#thinking-controls");
       if (host) new MutationObserver(syncChip).observe(host, { childList: true, subtree: true });
       document.addEventListener("change", (event) => {
-        if (event.target.id === pill.dataset.effortChip.slice(1)) syncChip();
+        if (event.target.id === "effort-select") syncChip();
       });
     }
     pill.addEventListener("click", (event) => {
       if (event.target !== pill && !trigger.contains(event.target)) return;
-      if (select.disabled) return;
+      if (trigger.disabled) return;
       if (pill.querySelector(".picker-menu")) { closeMenus(); return; }
-      if (pill.dataset.cascade) buildCascadeMenu(pill, select);
+      if (select.id === "model-picker") openComposerPicker("model");
       else buildMenu(select, pill);
-      if (pill.classList.contains("model-pill")) document.dispatchEvent(new Event("zettra:model-picker-open"));
     });
   }
   document.addEventListener("click", (event) => {

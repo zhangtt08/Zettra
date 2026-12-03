@@ -619,7 +619,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           command: callbacks.command,
           args: callbacks.args ?? [],
           env: prepared.env,
-          workdir: this.getWorkdir(),
         });
         agentProcessHandle = await this.sandbox.spawn(executable.command, executable.args, {
           cwd: this.getWorkdir(),

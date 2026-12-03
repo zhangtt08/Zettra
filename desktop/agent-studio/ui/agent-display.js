@@ -1,7 +1,7 @@
 export const displayAgentName = (name) => String(name || "").replace(/\s*[（(]Magpie[）)]$/iu, "").trim();
 
 export function canSelectAgent(agent) {
-  return Boolean(agent?.supported && (!agent.viaMagpie || agent.models?.length));
+  return Boolean(agent?.supported && !agent.authRequired && (!agent.viaMagpie || agent.models?.length));
 }
 
 function connectionSource(agent) {

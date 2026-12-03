@@ -399,7 +399,6 @@ child.on('exit', code => { process.exitCode = code ?? 1; });
         executable = resolveDeepSeekHarnessSpawn({
           ...launch,
           env: { ...launch.env, Path: nodeDir },
-          workdir: rootDir,
           platform: 'win32',
         });
       }
@@ -549,7 +548,6 @@ describe('resolveDeepSeekHarnessSpawn', () => {
     const options = {
       command: 'npx',
       args: ['--prefer-online', '-y'],
-      workdir: rootDir,
       env: { LODY_DSH_NODE_EXECUTABLE: process.execPath, Path: rootDir },
       platform: 'win32' as const,
     };
@@ -571,8 +569,24 @@ describe('resolveDeepSeekHarnessSpawn', () => {
     expect(() => resolveDeepSeekHarnessSpawn(options)).toThrow('npx was not found');
   });
 
+  it('runs the standard installed npm when the inherited PATH predates installation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lody-dsh-installed-npm-'));
+    temporaryRoots.push(root);
+    const programFiles = join(root, 'Program Files');
+    const nodeDir = join(programFiles, 'nodejs');
+    const npmBin = join(nodeDir, 'node_modules', 'npm', 'bin');
+    await mkdir(npmBin, { recursive: true });
+    await writeFile(join(nodeDir, 'npx.cmd'), '@exit /b 99\r\n');
+    await writeFile(join(npmBin, 'npx-cli.js'), 'console.log(JSON.stringify(process.argv.slice(2)))');
+    const args = ['--prefer-offline', '-y'];
+    const env = { LODY_DSH_NODE_EXECUTABLE: process.execPath, Path: '.;node_modules\\.bin', ProgramFiles: programFiles };
+    const launch = resolveDeepSeekHarnessSpawn({ command: 'npx', args, env, platform: 'win32' });
+    const result = await promisify(execFile)(launch.command, launch.args);
+    expect(JSON.parse(result.stdout)).toEqual(args);
+  });
+
   it('leaves non-Windows and non-DSH commands unchanged', () => {
-    const options = { command: 'npx', args: ['-y', 'example'], env: {}, workdir: '/unused' };
+    const options = { command: 'npx', args: ['-y', 'example'], env: {} };
     expect(resolveDeepSeekHarnessSpawn({ ...options, platform: 'win32' })).toEqual({
       command: options.command,
       args: options.args,

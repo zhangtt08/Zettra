@@ -64,7 +64,7 @@ catalog:
   react: 19.2.0
   react-dom: 19.2.0
   typescript: ^5.9.3
-  undici: ^6.26.0
+  undici: 6.29.1
   vite: ^8.2.2
   vite-plugin-top-level-await: ^1.6.0
   vite-plugin-wasm: ^3.6.0
@@ -83,6 +83,11 @@ minimumReleaseAge: 10080
 
 # Keep approved upgrades and grandfathered versions exact; later releases remain quarantined.
 minimumReleaseAgeExclude:
+  # Exact versions carrying the December Windows runtime security fixes.
+  - cross-spawn@7.1.0
+  - ws@8.23.0
+  - undici@6.29.1
+  - tar@8.0.5
   # Highlights migration: pin the beta API and matching Diffs/theme adapters.
   - '@pierre/highlights@0.2.0'
   - '@pierre/diffs@1.6.1'
@@ -251,6 +256,10 @@ onlyBuiltDependencies:
   - workerd
 
 overrides:
+  cross-spawn@7: 7.1.0
+  ws@8: 8.23.0
+  undici@6: 6.29.1
+  tar@7: 8.0.5
   # The local Lab server shares the approved Node-API 10 SQLite runtime.
   '@loro-dev/sqlite-riverrun>better-sqlite3': 13.0.3
   # ASN.1 decorators and consumers must share one schema registry for WebRTC DTLS certificates.

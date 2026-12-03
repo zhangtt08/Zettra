@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { ProjectReview } from '../runtime/project-review.mjs';
 import { request as ownerRequest, socketPaths } from '../runtime/local-client.mjs';
-const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), root = path.join(desktop, 'runtime-dist');
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), root = process.env.ZETTRA_VERIFICATION_RUNTIME || path.join(desktop, 'runtime-dist');
 const fixture = await mkdtemp(path.join(os.tmpdir(), 'studio-parallel-acp-')), data = path.join(fixture, 'data'), native = path.join(fixture, 'native');
 const capture = path.join(fixture, 'prompts.jsonl'), gate = path.join(fixture, 'release');
 await mkdir(data); await mkdir(native); await writeFile(capture, '');
@@ -152,6 +152,8 @@ try {
   assert.equal((await readFile(capture, 'utf8')).trim().split('\n').length, 6);
   checks.push('a corrupt historical delivery stays unchanged and cannot block another verified receipt or trigger ACP execution');
   checks.push('restart restores finished parallel work, revision provenance and accepted tree without another ACP prompt');
-  await request('stop'); const state = path.join(desktop, 'runtime/state/parallel'); await mkdir(state, { recursive: true });
+  await request('stop');
+  const state = process.env.ZETTRA_PARALLEL_REPORT_DIR || path.join(desktop, 'runtime/state/parallel');
+  await mkdir(state, { recursive: true });
   await writeFile(path.join(state, 'report.json'), JSON.stringify({ ok: true, fixture, liveModelCalls: false, checks }, null, 2)); console.log(JSON.stringify({ ok: true, checks }));
 } finally { await writeFile(gate, 'release').catch(() => {}); child.stdin.end(); await exited; }

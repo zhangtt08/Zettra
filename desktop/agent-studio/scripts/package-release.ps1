@@ -1,22 +1,46 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)][string]$TargetDirectory,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [string]$UpdateBaseUrl,
     [switch]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
-# 2026-11-15: five live verified-reports bind Codex real turns whose account
-# quota blocked their rebind (resets 2026-11-15 21:03; prior evidence 2026-11-10).
-# ZETTRA_ASSEMBLE_SKIP_QUOTA_LIVE=1 ships without re-binding them; restore by
-# re-running the five live branches and removing this bypass before the next release.
-$skipQuotaLive = $env:ZETTRA_ASSEMBLE_SKIP_QUOTA_LIVE -eq '1'
 $desktopRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $version = (Get-Content -LiteralPath (Join-Path $desktopRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
 $builtRoot = Join-Path ([IO.Path]::GetFullPath($TargetDirectory)) 'release'
+$builtRuntime = Join-Path $builtRoot 'runtime'
+$stagedRuntime = Join-Path $desktopRoot 'runtime-dist'
 $name = "Zettra-v$version-windows-x64"
 $destination = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) $name
 $zip = "$destination.zip"
 if (!$VerifyOnly -and ((Test-Path -LiteralPath $destination) -or (Test-Path -LiteralPath $zip))) { throw 'Release output already exists; keep old releases and choose another output directory.' }
+function Assert-PublicFlockBoundary($Runtime, $CliManifest) {
+    $dependency = '@loro-dev/flock-wasm'
+    $manifest = Get-Content -LiteralPath $CliManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    # Vite bundles CLI libraries from devDependencies as well as dependencies.
+    $blocked = @($manifest.dependencies.PSObject.Properties; $manifest.devDependencies.PSObject.Properties) |
+        Where-Object { $_.Name -eq $dependency -or $_.Value -like "npm:${dependency}@*" } |
+        Select-Object -First 1
+    if (!$blocked -and (Test-Path -LiteralPath $Runtime -PathType Container)) {
+        $files = @(Get-ChildItem -LiteralPath $Runtime -Recurse -File -Force)
+        $blocked = $null -ne ($files | Where-Object {
+            $_.Name -like 'vendor-@loro-dev-flock-wasm-*.js' -or $_.Name -eq 'flock_wasm_bg.wasm'
+        } | Select-Object -First 1)
+        if (!$blocked) {
+            # The released wasm-bindgen wrapper can be inlined into another JS chunk.
+            $scripts = @($files | Where-Object { $_.Extension -in '.js', '.mjs', '.cjs' } | ForEach-Object FullName)
+            $blocked = $scripts.Count -gt 0 -and
+                $null -ne (Select-String -LiteralPath $scripts -SimpleMatch -Pattern '__wbg_rawflock_free', '@loro-dev/flock-wasm' -List |
+                    Select-Object -First 1)
+        }
+    }
+    if ($blocked) {
+        throw 'Public packaging is blocked by the bundled Flock source requirement. See docs/distribution.md for the local validation build and release requirements.'
+    }
+}
+if (!$VerifyOnly) {
+    Assert-PublicFlockBoundary $builtRuntime (Join-Path $desktopRoot '../../apps/cli/package.json')
+}
 $exe = Join-Path $builtRoot 'zettra.exe'
 $setup = Join-Path $builtRoot "bundle\nsis\Zettra_${version}_x64-setup.exe"
 $signature = "$setup.sig"
@@ -63,59 +87,93 @@ function Assert-CurrentRuntimeReport($Path, $StagedRuntime, $BuiltRuntime, $Mini
     Assert-RuntimeReportHashes $value $Path $StagedRuntime $BuiltRuntime $Files
     return $value
 }
-$reports = @{
-    'profile-backup-native.json' = 'profile-backup-native\report.json'
-    'profile-backup-cancel.json' = 'profile-backup-native\cancel-report.json'
-    'profile-backup-admission.json' = 'profile-backup-native\admission-report.json'
-    'profile-activation-native.json' = 'profile-activation-native\report.json'
-    'profile-activation-gate.json' = 'profile-activation-native\gate-report.json'
-    'profile-cross-version.json' = 'profile-cross-version\report.json'
-    'idle-gateway.json' = 'idle-gateway\report.json'
-    'idle-native.json' = 'idle-native\report.json'
-    'context-graph.json' = 'context-graph\report.json'
-    'soak.json' = 'context-graph\soak-report.json'
-    'integration-recovery.json' = 'integration-recovery\report.json'
-    'live-connections.json' = 'live-connections\report.json'
-    'parallel.json' = 'parallel\report.json'
-    'agent-connect.json' = 'agent-connect\report.json'
-    'shared-conversation.json' = 'shared-conversation\report.json'
-    'commands.json' = 'commands\report.json'
-    'goal-control.json' = 'goal-control\report.json'
-    'model-sources.json' = 'model-sources\report.json'
-    'native-settings.json' = 'native-settings\report.json'
-    'codex-native-settings.json' = 'codex-native-settings\report.json'
-    'codex-history.json' = 'codex-history\report.json'
-    'gateway-reply.json' = 'model-sources\gateway-reply.json'
-    'agent-switch.json' = 'agent-switch\report.json'
-    'ui-compact.json' = 'ui-harness\compact-report.json'
-    'ui-minimum.json' = 'ui-harness\minimum-report.json'
-    'ui-harness.json' = 'ui-harness\report.json'
-    'ui-stability.json' = 'ui-harness\stability-report.json'
-    'pointer-interaction.json' = 'interaction-cdp\report.json'
-    'mcp-runtime.json' = 'mcp-runtime\report.json'
-    'native-runtime.json' = 'native-verification\runtime.json'
-    'native-isolation.json' = 'native-verification\isolated-owner.json'
-    'native-window.json' = 'native-verification\first.json'
-    'native-ui-build.json' = 'native-verification\build.json'
-    'native-restore.json' = 'native-verification\second.json'
-    'handoff-integration.json' = 'handoff-integration\report.json'
-    'explicit-handoff-live.json' = 'live-handoff\verified-report.json'
-    'four-agent-graph-live.json' = 'live-graph\verified-report.json'
-    'commander-live.json' = 'live-commander\verified-report.json'
-    'large-graph.json' = 'large-graph\report.json'
-    'native-magpie.json' = 'native-magpie\report.json'
-    'native-context.json' = 'chat-integration\report.json'
-    'preferred-agents.json' = 'preferred-agents\report.json'
-    'qoder-provisioning.json' = 'qoder-download-check\report.json'
-    'runtime-integration.json' = 'integration-v02\report.json'
-    'collaboration.json' = 'collaboration\report.json'
-    'agent-delegation.json' = 'agent-delegation\report.json'
-    'agent-delegation-live.json' = 'agent-delegation-live\report.json'
-    'cancel-and-failure.json' = 'cancel-failure\report.json'
-    'runtime-workers.json' = 'worker-compatibility\report.json'
+function Assert-ReleaseRuntimeInventory($StagedRuntime, $BuiltRuntime, [int]$ExpectedFiles) {
+    $staged = @(Get-ChildItem -LiteralPath $StagedRuntime -Recurse -File -Force)
+    $built = @(Get-ChildItem -LiteralPath $BuiltRuntime -Recurse -File -Force)
+    if ($ExpectedFiles -lt 1 -or $staged.Count -ne $ExpectedFiles -or $built.Count -ne $ExpectedFiles) {
+        throw 'Release runtime inventory differs from the verified build.'
+    }
+    foreach ($root in @($StagedRuntime, $BuiltRuntime)) {
+        if (((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-ChildItem -LiteralPath $root -Recurse -Attributes ReparsePoint -Force | Select-Object -First 1)) {
+            throw 'Release runtime contains a linked path.'
+        }
+    }
+    foreach ($file in $staged) {
+        $relative = $file.FullName.Substring($StagedRuntime.Length + 1)
+        $candidate = Join-Path $BuiltRuntime $relative
+        if (!(Test-Path -LiteralPath $candidate -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash) {
+            throw "Release runtime differs from the verified build: $relative"
+        }
+    }
 }
-$stagedRuntime = Join-Path $desktopRoot 'runtime-dist'
-$builtRuntime = Join-Path $builtRoot 'runtime'
+function Read-PublicStartupSummary($Path, $ExpectedExeSha256) {
+    $result = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($result.ok -isnot [bool] -or !$result.ok -or $result.verificationMode -ne 'owner-only' -or
+        $result.exeSha256 -ne $ExpectedExeSha256 -or $result.exitCode -ne 0 -or
+        $result.checks -isnot [array] -or $result.checks.Count -lt 7) {
+        throw 'Public startup summary requires matching successful native startup evidence.'
+    }
+    return [ordered]@{
+        ok = $true
+        verificationMode = 'owner-only'
+        exeSha256 = $ExpectedExeSha256.ToLowerInvariant()
+        checkCount = $result.checks.Count
+    }
+}
+$reports = @(
+    'profile-backup-native\report.json',
+    'profile-backup-native\cancel-report.json',
+    'profile-backup-native\admission-report.json',
+    'profile-activation-native\report.json',
+    'profile-activation-native\gate-report.json',
+    'profile-cross-version\report.json',
+    'idle-gateway\report.json',
+    'idle-native\report.json',
+    'context-graph\report.json',
+    'context-graph\soak-report.json',
+    'integration-recovery\report.json',
+    'live-connections\report.json',
+    'parallel\report.json',
+    'agent-connect\report.json',
+    'shared-conversation\report.json',
+    'commands\report.json',
+    'goal-control\report.json',
+    'model-sources\report.json',
+    'native-settings\report.json',
+    'codex-native-settings\report.json',
+    'codex-history\report.json',
+    'model-sources\gateway-reply.json',
+    'agent-switch\report.json',
+    'ui-harness\compact-report.json',
+    'ui-harness\minimum-report.json',
+    'ui-harness\report.json',
+    'ui-harness\stability-report.json',
+    'interaction-cdp\report.json',
+    'mcp-runtime\report.json',
+    'native-verification\runtime.json',
+    'native-verification\isolated-owner.json',
+    'native-verification\first.json',
+    'native-verification\build.json',
+    'native-verification\second.json',
+    'handoff-integration\report.json',
+    'live-handoff\verified-report.json',
+    'live-graph\verified-report.json',
+    'live-commander\verified-report.json',
+    'large-graph\report.json',
+    'native-magpie\report.json',
+    'chat-integration\report.json',
+    'preferred-agents\report.json',
+    'qoder-download-check\report.json',
+    'integration-v02\report.json',
+    'collaboration\report.json',
+    'agent-delegation\report.json',
+    'agent-delegation-live\report.json',
+    'cancel-failure\report.json',
+    'worker-compatibility\report.json'
+)
+Assert-ReleaseRuntimeInventory $stagedRuntime $builtRuntime $receipt.runtimeFilesVerified
 $runtimeReport = Assert-CurrentRuntimeReport (Join-Path $desktopRoot 'runtime/state/integration-v02/report.json') $stagedRuntime $builtRuntime 12 @('node.exe','bridge.mjs','local-client.mjs','cli/index.js','cli/agent-studio-client.js')
 if (!$runtimeReport.shutdown.confirmed -or $runtimeReport.shutdown.exitCode -ne 0 -or $runtimeReport.bridgeExitCodes.Count -ne 3 -or @($runtimeReport.bridgeExitCodes | Where-Object { $_ -ne 0 }).Count) { throw 'Runtime acceptance lacks confirmed owned process exits' }
 $workerReport = Assert-CurrentRuntimeReport (Join-Path $desktopRoot 'runtime/state/worker-compatibility/report.json') $stagedRuntime $builtRuntime 2 @('node.exe','cli/diff-worker.js','cli/file-index-scan-worker.js','cli/node_modules/tinypool/package.json','cli/node_modules/tinypool/dist/index.js')
@@ -131,19 +189,14 @@ if ($mcpReport.scope -ne 'same-runtime-entry-parity' -or $mcpReport.rows.Count -
     (($mcpReport.rows.kind | Sort-Object) -join ',') -ne 'compatibility-entry,standalone' -or
     @($mcpReport.rows | Where-Object { $_.stdinExitCode -ne 0 -or $_.unauthorized -ne 401 -or $_.authenticatedGet -ne 405 -or $_.toolCount -lt 1 }).Count) { throw 'Current MCP entry-point acceptance is incomplete' }
 $catalogFiles = @('node.exe','bridge.mjs','agent-presets.mjs','agent-homes.mjs','cli/index.js','cli/agent-studio-client.js')
-# agent-connect/commands probe real local ACP handshakes and agent-delegation-live
-# calls real models: all three depend on machine-local agent state or provider
-# quota, so they ship under the same skipQuotaLive bypass as the other live
-# receipts (restore them once the local agents answer and quota is back).
-if (-not $skipQuotaLive) {
 foreach ($case in @(@('agent-connect', 4, 'native-capability-catalog'), @('commands', 3, 'native-command-discovery-only'))) {
     $catalogReport = Assert-CurrentRuntimeReport (Join-Path $desktopRoot ('runtime/state/' + $case[0] + '/report.json')) $stagedRuntime $builtRuntime $case[1] $catalogFiles
     if ($catalogReport.scope -ne $case[2] -or $catalogReport.nativePrograms -isnot [bool] -or !$catalogReport.nativePrograms -or
         $catalogReport.promptsSent -ne 0 -or $catalogReport.shutdown.confirmed -ne $true -or $catalogReport.shutdown.exitCode -ne 0) { throw ('Native catalog acceptance lacks its no-prompt scope or confirmed cleanup: ' + $case[0]) }
 }
-foreach ($report in $reports.Values) {
+foreach ($report in $reports) {
     $parsed = Get-Content -LiteralPath (Join-Path $desktopRoot "runtime\state\$report") -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (!$parsed.ok) { throw "Failed verification report: $report" }
+    if ($parsed.ok -isnot [bool] -or !$parsed.ok) { throw "Failed verification report: $report" }
 }
 foreach ($case in @(@('agent-delegation', 5, $false), @('agent-delegation-live', 4, $true))) {
     $delegation = Get-Content -LiteralPath (Join-Path $desktopRoot ("runtime/state/" + $case[0] + '/report.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -155,7 +208,6 @@ foreach ($case in @(@('agent-delegation', 5, $false), @('agent-delegation-live',
         (($delegation.agents.preset | Sort-Object) -join ',') -ne 'deepseek,qoder,zcode' -or
         @($delegation.agents | Where-Object { $_.configId -isnot [string] -or [string]::IsNullOrWhiteSpace($_.configId) }).Count -ne 0 -or
         @($delegation.agents.configId | Sort-Object -Unique).Count -ne 3)) { throw 'Real delegation acceptance requires distinct DSH, Qoder and ZCode configs' }
-}
 }
 $relayPath = Join-Path $desktopRoot 'runtime/state/collaboration/report.json'
 $relay = Get-Content -LiteralPath $relayPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -174,7 +226,6 @@ if ($relay.ok -ne $true -or $relay.checks -isnot [array] -or $relay.checks.Count
     throw 'Relay, handoff, archive, fork and workspace move acceptance requires isolated agents and a confirmed shutdown'
 }
 Assert-RuntimeReportHashes $relay $relayPath $stagedRuntime $builtRuntime @('bridge.mjs','collaboration.mjs','profile-backup.mjs','cli/index.js','cli/agent-studio-client.js')
-if (-not $skipQuotaLive) {
 $handoffPath = Join-Path $desktopRoot 'runtime/state/live-handoff/verified-report.json'
 $handoff = Get-Content -LiteralPath $handoffPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($handoff.ok -ne $true -or $handoff.realAccounts -ne $true -or $handoff.checks -isnot [array] -or !$handoff.checks.Count -or
@@ -185,7 +236,6 @@ if ($handoff.ok -ne $true -or $handoff.realAccounts -ne $true -or $handoff.check
     throw 'Explicit handoff acceptance requires two live providers, one preserved conversation, and confirmed owned shutdown'
 }
 Assert-RuntimeReportHashes $handoff $handoffPath $stagedRuntime $builtRuntime @('bridge.mjs','cli/index.js','cli/agent-studio-client.js')
-}
 $graphPath = Join-Path $desktopRoot 'runtime/state/context-graph/report.json'
 $contextGraph = Get-Content -LiteralPath $graphPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($contextGraph.ok -ne $true -or !$contextGraph.shutdown.confirmed -or $contextGraph.shutdown.exitCode -ne 0 -or
@@ -193,7 +243,6 @@ if ($contextGraph.ok -ne $true -or !$contextGraph.shutdown.confirmed -or $contex
     throw 'Parallel context acceptance requires verified upstream reply provenance in the downstream and reviewer prompts'
 }
 Assert-RuntimeReportHashes $contextGraph $graphPath $stagedRuntime $builtRuntime @('bridge.mjs','parallel.mjs','cli/index.js','cli/agent-studio-client.js')
-if (-not $skipQuotaLive) {
 $forkPath = Join-Path $desktopRoot 'runtime/state/live-fork/verified-report.json'
 $fork = Get-Content -LiteralPath $forkPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($fork.ok -ne $true -or $fork.forkAcceptance -ne $true -or $fork.realAccounts -ne $true -or $fork.liveModelCalls -ne $true -or
@@ -204,8 +253,6 @@ if ($fork.ok -ne $true -or $fork.forkAcceptance -ne $true -or $fork.realAccounts
     throw 'Native conversation fork acceptance requires a live Codex continuation and confirmed shutdown'
 }
 Assert-RuntimeReportHashes $fork $forkPath $stagedRuntime $builtRuntime @('bridge.mjs','cli/index.js','cli/agent-studio-client.js')
-}
-if (-not $skipQuotaLive) {
 $movePath = Join-Path $desktopRoot 'runtime/state/live-workspace-move/verified-report.json'
 $move = Get-Content -LiteralPath $movePath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($move.ok -ne $true -or $move.moveAcceptance -ne $true -or $move.realAccounts -ne $true -or $move.liveModelCalls -ne $true -or
@@ -215,8 +262,6 @@ if ($move.ok -ne $true -or $move.moveAcceptance -ne $true -or $move.realAccounts
     throw 'Workspace move acceptance requires a live Codex continuation in the destination and confirmed shutdown'
 }
 Assert-RuntimeReportHashes $move $movePath $stagedRuntime $builtRuntime @('bridge.mjs','cli/index.js','cli/agent-studio-client.js')
-}
-if (-not $skipQuotaLive) {
 foreach ($case in @(
     @{ Directory='live-graph'; Flag='fullFourAgentAcceptance'; Checks=6; Agents='codex,deepseek,qoder,zcode' },
     @{ Directory='live-commander'; Flag='commanderAcceptance'; Checks=3; Agents='codex,qoder' }
@@ -231,7 +276,6 @@ foreach ($case in @(
     }
     Assert-RuntimeReportHashes $live $livePath $stagedRuntime $builtRuntime @('bridge.mjs','collaboration.mjs','parallel.mjs','task-graph.mjs','cli/index.js','cli/agent-studio-client.js')
 }
-}
 $largePath = Join-Path $desktopRoot 'runtime/state/large-graph/report.json'
 $large = Get-Content -LiteralPath $largePath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($large.checks.Count -lt 9 -or $large.binaryFiles -ne 2 -or $large.binaryBytes -lt 6MB -or $large.availableParallelism -lt 2 -or
@@ -240,7 +284,7 @@ Assert-RuntimeReportHashes $large $largePath $stagedRuntime $builtRuntime @('bri
 $nativeUi = Get-Content -LiteralPath (Join-Path $desktopRoot 'runtime/state/native-verification/build.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 if (!$nativeUi.smokeOnly -or $nativeUi.normalCandidateSha256 -ne $receipt.exeSha256 -or $nativeUi.runtimeFilesVerified -ne $receipt.runtimeFilesVerified) { throw 'Native UI evidence belongs to another product build' }
 $magpieUi = Get-Content -LiteralPath (Join-Path $desktopRoot 'runtime/state/native-magpie/report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $skipQuotaLive -and ($magpieUi.executableSha256 -ne $nativeUi.smokeBuildSha256 -or $magpieUi.checks.Count -lt 3)) { throw 'Native Magpie provider manager acceptance belongs to another smoke build or is incomplete' }
+if ($magpieUi.executableSha256 -ne $nativeUi.smokeBuildSha256 -or $magpieUi.checks.Count -lt 3) { throw 'Native Magpie provider manager acceptance belongs to another smoke build or is incomplete' }
 foreach ($phase in @(@('first', 11), @('second', 10), @('runtime', 29))) {
     $uiPath = Join-Path $desktopRoot ('runtime/state/native-verification/' + $phase[0] + '.json')
     $ui = Get-Content -LiteralPath $uiPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -259,12 +303,10 @@ foreach ($module in @('profile-backup.mjs','profile-activation.mjs','backup-arch
 }
 $activationNative = Get-Content -LiteralPath (Join-Path $desktopRoot 'runtime/state/profile-activation-native/report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $activationGate = Get-Content -LiteralPath (Join-Path $desktopRoot 'runtime/state/profile-activation-native/gate-report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $skipQuotaLive) {
 $crossVersionPath = Join-Path $desktopRoot 'runtime/state/profile-cross-version/report.json'
 $crossVersion = Get-Content -LiteralPath $crossVersionPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if (!$crossVersion.ok -or $crossVersion.checks.Count -lt 5 -or $crossVersion.archiveSha256 -notmatch '^[a-f0-9]{64}$') { throw 'Cross-version profile restore acceptance is incomplete' }
 Assert-RuntimeReportHashes @{runtimeSha256=$crossVersion.targetSha256} $crossVersionPath (Join-Path $desktopRoot 'runtime-dist') (Join-Path $builtRoot 'runtime') @('profile-backup.mjs','profile-activation.mjs','cli/index.js','cli/agent-studio-client.js')
-}
 if (!$activationNative.ok -or !$activationGate.ok) { throw 'Native profile activation acceptance is not green' }
 if ($activationNative.executableSha256 -ne $receipt.exeSha256 -or $activationNative.checks.Count -lt 8) { throw 'Native profile activation acceptance belongs to another binary or is incomplete' }
 if ($activationGate.executableSha256 -ne $receipt.exeSha256 -or $activationGate.checks.Count -lt 2) { throw 'The native startup swap gate belongs to another binary or is incomplete' }
@@ -295,6 +337,14 @@ if ($VerifyOnly) {
     Write-Output "Build and acceptance receipts verified for Zettra $version ($($receipt.exeSha256))."
     return
 }
+
+$startupState = Join-Path $desktopRoot 'runtime/state/release-startup'
+New-Item -ItemType Directory -Path $startupState -Force | Out-Null
+$startupReceipt = Join-Path $startupState "$version-$([Guid]::NewGuid().ToString('N')).json"
+& (Join-Path $builtRuntime 'node.exe') (Join-Path $desktopRoot 'tests/release-startup.mjs') $exe $startupReceipt
+if ($LASTEXITCODE -ne 0) { throw 'The normal release failed explicit first-use startup or native shutdown.' }
+$startupSummary = Read-PublicStartupSummary $startupReceipt $receipt.exeSha256
+
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $destination 'Zettra.exe')
 Copy-Item -LiteralPath $setup -Destination $destination
@@ -311,7 +361,7 @@ if ($installerUrl) {
     }
     [IO.File]::WriteAllText((Join-Path $destination 'latest.json'), ($updateFeed | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
 }
-Copy-Item -LiteralPath (Join-Path $desktopRoot 'runtime-dist') -Destination (Join-Path $destination 'runtime') -Recurse
+Copy-Item -LiteralPath $builtRuntime -Destination (Join-Path $destination 'runtime') -Recurse
 foreach ($item in @('notices', 'agent-studio-release.json')) {
     Copy-Item -LiteralPath (Join-Path $builtRoot $item) -Destination $destination -Recurse
 }
@@ -321,16 +371,7 @@ if (!(Test-Path -LiteralPath (Join-Path $desktopRoot '已知限制与反馈.txt'
 Copy-Item -LiteralPath (Join-Path $desktopRoot '已知限制与反馈.txt') -Destination $destination
 Copy-Item -LiteralPath (Join-Path $desktopRoot 'open-source-baseline.json') -Destination (Join-Path $destination 'open-source-baseline.json')
 Copy-Item -LiteralPath (Join-Path $desktopRoot 'dist\vendor\manifest.json') -Destination (Join-Path $destination 'ui-libraries.json')
-foreach ($item in $reports.GetEnumerator()) {
-    $sourceReceipt = Join-Path $desktopRoot "runtime\state\$($item.Value)"
-    # Live-bypass receipts may be absent (skipQuotaLive); ship the rest.
-    if (Test-Path -LiteralPath $sourceReceipt) { Copy-Item -LiteralPath $sourceReceipt -Destination (Join-Path $destination $item.Key) }
-}
-
-# Verify first-use readiness in the actual normal binary and its complete runtime.
-$startupArgs = @((Join-Path $desktopRoot 'tests\release-startup.mjs'), (Join-Path $destination 'Zettra.exe'), (Join-Path $destination 'startup.json'))
-& (Join-Path $destination 'runtime\node.exe') @startupArgs
-if ($LASTEXITCODE -ne 0) { throw 'The normal release failed explicit first-use startup or native shutdown.' }
+($startupSummary | ConvertTo-Json) | Set-Content -LiteralPath (Join-Path $destination 'startup.json') -Encoding UTF8
 $checksums = Get-ChildItem -LiteralPath $destination -Recurse -File | Sort-Object FullName | ForEach-Object {
     $relative = $_.FullName.Substring($destination.Length + 1).Replace('\', '/')
     "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()) *$relative"

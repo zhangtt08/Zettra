@@ -28,7 +28,6 @@ export function messageWithFiles(text, files) {
 }
 export function installAttachments({ toast }) {
   const input = document.querySelector('#attachment-input'), list = document.querySelector('#attachment-list');
-  const button = document.querySelector('#attach-files');
   let rows = [], generation = 0, busy = false;
   const render = () => {
     list.replaceChildren(); list.hidden = !rows.length;
@@ -43,7 +42,7 @@ export function installAttachments({ toast }) {
   async function add(files) {
     if (busy) return;
     const token = generation;
-    busy = true; button.disabled = true;
+    busy = true;
     try {
       if (files.length + rows.length > 3) throw new Error('一次最多附加 3 个文件');
       const next = [...rows];
@@ -58,9 +57,8 @@ export function installAttachments({ toast }) {
       if (next.reduce((size, row) => size + new TextEncoder().encode(row.text).length, 0) > MAX_TOTAL_BYTES) throw new Error('附加文件合计超过 48 KiB，请减少内容');
       if (token === generation) { rows = next; render(); }
     } catch (error) { if (token === generation) toast(String(error)); }
-    finally { if (token === generation) { busy = false; button.disabled = false; input.value = ''; } }
+    finally { if (token === generation) { busy = false; input.value = ''; } }
   }
-  button.addEventListener('click', () => input.click());
   input.addEventListener('change', () => void add([...input.files]));
   // Drag a text file onto the composer to attach it — same validation and
   // limits as the file picker, with a visible drop target while hovering.
@@ -91,55 +89,15 @@ export function installAttachments({ toast }) {
       .filter((item) => item.kind === 'file')
       .map((item) => item.webkitGetAsEntry?.())
       .filter(Boolean);
-    if (entries.some((entry) => entry.isDirectory)) void addEntries(entries);
-    else if (event.dataTransfer.files.length) void add([...event.dataTransfer.files]);
-  });
-  /**
-   * Drag a folder and it walks the tree: each readable text file inside becomes a
-   * normal attachment (same limits), and non-text items are listed as a path
-   * reference block so the agent still learns what is there. Plain files keep
-   * the simple add() path.
-   */
-  async function addEntries(entries) {
-    if (busy) return;
-    const files = [];
-    const otherPaths = [];
-    const walk = async (entry, prefix) => {
-      if (!entry) return;
-      if (entry.isFile) {
-        const file = await new Promise((resolve, reject) => entry.file(resolve, reject)).catch(() => null);
-        if (!file) return;
-        const renamed = new File([file], prefix + file.name, { type: file.type });
-        try {
-          await readTextFile(renamed);
-          files.push(renamed);
-        } catch {
-          otherPaths.push(prefix + file.name);
-        }
-        return;
-      }
-      const reader = entry.createReader();
-      let batch;
-      do {
-        batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject)).catch(() => []);
-        for (const child of batch) await walk(child, prefix + entry.name + '/');
-      } while (batch.length);
-    };
-    for (const entry of entries) await walk(entry, '');
-    if (!files.length && !otherPaths.length) { toast('没有识别到可用的文件'); return; }
-    if (files.length) await add(files.slice(0, 3));
-    if (otherPaths.length) {
-      const prompt = document.querySelector('#prompt');
-      const list = otherPaths.slice(0, 40).join('\n');
-      const suffix = `${prompt.value ? '\n\n' : ''}\u62d6\u5165\u7684\u6587\u4ef6\u5939\u8fd8\u5305\u542b\u4ee5\u4e0b\u672a\u8bfb\u53d6\u5185\u5bb9\u7684\u8def\u5f84\uff08\u53ef\u4f5c\u4e3a\u540e\u7eed\u5f15\u7528\uff09\uff1a\n${list}${otherPaths.length > 40 ? `\n\u2026\u53e6 ${otherPaths.length - 40} \u9879` : ''}\n`;
-      prompt.value = prompt.value + suffix;
-
-      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+    if (entries.some((entry) => entry.isDirectory)) {
+      toast("请选择要附加的文本文件。要处理整个项目，可从工作区菜单添加目录。");
+      return;
     }
-    if (files.length + otherPaths.length > 40 && files.length < 3) toast(`文件夹较大，仅采集了部分文本文件；${otherPaths.length} 项以路径列出`);
-  }
+    if (event.dataTransfer.files.length) void add([...event.dataTransfer.files]);
+  });
   return { get rows() { return rows.map((row) => ({ ...row })); }, get busy() { return busy; },
-    clear() { ++generation; rows = []; busy = false; button.disabled = false; input.value = ''; render(); },
+    pick() { if (!busy) input.click(); },
+    clear() { ++generation; rows = []; busy = false; input.value = ''; render(); },
     restore(files) { if (!rows.length) { rows = files; render(); } },
   };
 }

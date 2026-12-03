@@ -14,10 +14,12 @@ const paths = {
   compose: '<path d="m15 3 6 6M13 5l6 6M5 14 16 3a2 2 0 0 1 3 3L8 17l-5 1z"/><path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7"/>',
   folder: '<path d="M3 7V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   cube: '<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7 4.8l9 5"/>',
+  x: '<path d="m6 6 12 12M18 6 6 18"/>',
   search: '<circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M9 21h6"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   "arrow-up": '<path d="M12 20V4M5 11l7-7 7 7"/>',
+  "arrow-down": '<path d="M12 4v16m-7-7 7 7 7-7"/>',
   sparkles: '<path d="m12 2 2.8 6.8L22 10l-5.4 5.1L18 22l-6-3.7L6 22l1.4-6.9L2 10l7.2-1.2z"/>',
   shield: '<path d="m12 2 8 3v6c0 6-8 11-8 11S4 17 4 11V5zM8 12l3 3 5-6"/>',
   layers: '<path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/>',
@@ -127,9 +129,45 @@ let sessionsRenderKey;
 const collapsedSessionGroups = new Set();
 let activePollTick;
 const readingVisible = () => !document.hidden && window.AgentStudioRuntime?.nativeVisible !== false &&
-  !document.documentElement.matches('.settings-open, .schedules-open, .notices-open, .collaboration-open');
+  !document.documentElement.matches('.settings-open, .collaboration-open');
 let wasReadingVisible = readingVisible();
 let preparingSend = false;
+let receiptRecovery = null;
+
+function includesSentTurn(turns, turnId) {
+  return turns?.some((turn) => turn.role === "user" && turn.id === turnId ||
+    turn.role === "assistant" && turn.userTurnId === turnId);
+}
+
+async function checkSendReceipt(recovery) {
+  if (!recovery || recovery.busy || state.active?.id !== recovery.payload.sessionId) return;
+  const generation = state.viewGeneration;
+  const current = () => generation === state.viewGeneration && receiptRecovery === recovery && state.pendingSend === recovery.payload;
+  recovery.busy = true;
+  renderConversation();
+  let read;
+  try { read = await bridge("chatRead", { sessionId: recovery.payload.sessionId }); }
+  catch { /* Keep the original send available for explicit reconciliation. */ }
+  finally { recovery.busy = false; }
+  if (!current()) return;
+  const { sessionId, turnId } = recovery.payload;
+  if (includesSentTurn(read?.turns, turnId) || includesSentTurn(state.turns, turnId)) {
+    if (recovery.restored && $("#prompt").value === recovery.draft && !attachments.busy &&
+        JSON.stringify(attachments.rows) === JSON.stringify(recovery.files)) {
+      $("#prompt").value = "";
+      attachments.clear();
+      updatePromptCount();
+    }
+    receiptRecovery = null;
+    state.pendingSend = null;
+    newTaskContext = "";
+    state.error = "";
+    state.running = true;
+    renderConversation();
+    startPolling(sessionId, turnId, includesSentTurn(read?.turns, turnId) ? read : undefined, true);
+    void refreshSessions();
+  } else renderConversation();
+}
 let pendingAssignment;
 const attachments = installAttachments({ toast });
 installPickerMenus();
@@ -150,21 +188,17 @@ function setError(message) {
 
 
 function renderEngine() {
-  const ready = state.engine.state === "ready";
-  const starting = ["starting", "stopping"].includes(state.engine.state);
-  $("#home-hint").textContent = !ready
-    ? state.engine.error || "输入消息开始对话。"
-    : state.error
-      ? state.error
-      : `已就绪 · ${state.models.length ? `${state.models.length} 个模型可选` : "正在读取模型"}` + (state.projects.length ? ` · ${state.projects.length} 个工作区` : "");
-  $("#home-hint").classList.toggle("sr-only", !state.error);
+  const hint = $("#home-hint");
+  const message = state.engine.state === "ready" ? state.error : "";
+  if (hint.textContent !== message) hint.textContent = message;
+  hint.hidden = !message;
   document.documentElement.dataset.runtimeState = state.engine.state;
   const home = $("#home-view");
   home.querySelector(".engine-callout")?.remove();
   if (state.engine.state === 'failed') {
     const callout = document.createElement("div");
     callout.className = "engine-callout";
-    callout.innerHTML = `<p>${escape(state.engine.error || "暂时无法连接，请重新尝试。")}</p><button type="button" id="start-engine" ${starting ? "disabled" : ""}>${starting ? "正在处理…" : "重新连接"}</button>`;
+    callout.innerHTML = `<p>${escape(state.engine.error || "暂时无法连接，请重新尝试。")}</p><button type="button" id="start-engine">重新连接</button>`;
     home.append(callout);
     callout.querySelector("#start-engine").addEventListener("click", () => void window.AgentStudioRuntime?.start());
   }
@@ -185,11 +219,10 @@ function renderProjects() {
   picker.dispatchEvent(new Event("zettra:picker-sync"));
 }
 
-function renderHomeModes() {
+function renderPermissions() {
   const picker = $("#home-mode-picker");
-  if (!picker) return;
   picker.disabled = !state.modes.length;
-  picker.parentElement.querySelector(".picker-trigger").title = picker.disabled ? "使用当前 Agent 的默认权限" : "选择新对话的权限模式";
+  picker.parentElement.querySelector(".picker-trigger").title = picker.disabled ? "使用当前 Agent 的默认权限" : "选择下一条消息的权限";
   const options = `<option value="">默认权限</option>` + state.modes.map((mode) => `<option value="${escape(mode.id)}">${escape(mode.name || mode.id)}</option>`).join("");
   if (picker.studioOptions !== options) { picker.innerHTML = options; picker.studioOptions = options; }
   picker.value = state.selectedMode || "";
@@ -199,21 +232,30 @@ function renderHomeModes() {
 function renderAgents() {
   const picker = $("#agent-picker");
   const visible = state.agents.filter((agent) => !agent.viaMagpie || canSelectAgent(agent) || (state.active && agent.id === state.config?.id));
+  if (state.active && state.config && !state.config.supported && !visible.some((agent) => agent.id === state.config.id)) visible.push(state.config);
   const options = describeAgentConnections(visible).map(({ name, entries }) => {
     const rows = entries.map(({ agent, label, connection }) => {
       const selectable = canSelectAgent(agent);
-      const status = selectable ? "" : agent.supported ? "（无可用模型）" : "（未连接）";
+      const status = selectable ? "" : agent.authRequired ? "（需登录）" : agent.supported ? "（无可用模型）" : "（未连接）";
       return `<option value="${escape(agent.id)}" data-connection="${escape(connection + status)}"${selectable ? "" : " disabled"}>${escape(label + status)}</option>`;
     }).join("");
     return entries.length > 1
       ? `<optgroup label="${escape(name)}" data-connections>${rows}</optgroup>`
       : rows;
-  }).join("") || `<option value="">${initialCatalogPending ? "尚未读取 Agent" : "暂无可用 Agent"}</option>`;
+  }).join("") || `<option value="">${initialCatalogPending ? "选择 Agent" : "暂无可用 Agent"}</option>`;
   if (picker.studioOptions !== options) { picker.innerHTML = options; picker.studioOptions = options; }
   if (state.config) picker.value = state.config.id;
   picker.disabled = !visible.length && state.engine.state !== 'stopped';
   picker.dispatchEvent(new Event("zettra:picker-sync"));
-  document.querySelector(".agent-initial").textContent = (state.config?.name || "A").slice(0, 1).toUpperCase();
+  renderAgentConnection();
+}
+
+function renderAgentConnection() {
+  const needsConnection = !state.active && state.engine.state === "ready" && !initialCatalogPending && !state.agents.some(canSelectAgent);
+  const authRequired = state.config?.authRequired === true;
+  $("#composer-connect-message").textContent = authRequired ? "请先在原软件登录当前 Agent。" : "暂无可用 Agent";
+  $("#home-connect").textContent = authRequired ? "Agent 设置" : "连接 Agent";
+  $("#composer-connect").hidden = !authRequired && !needsConnection;
 }
 
 function effortOption() {
@@ -242,14 +284,10 @@ function renderThinkingControls() {
     const control = state.controls.options.find((entry) => entry.id === id);
     return control?.type === "boolean" ? typeof value === "boolean" : control?.options.some((entry) => entry.value === value);
   }));
-  if (state.modes.length) parts.push(`<label class="thinking-field">权限模式<select id="mode-select"><option value="">Agent 默认</option>${state.modes.map((mode) => `<option value="${escape(mode.id)}"${state.selectedMode === mode.id ? " selected" : ""}>${escape(mode.name || mode.id)}</option>`).join("")}</select></label>`);
   if (choices.length > 0) {
     const id = option?.id || "reasoning_effort";
     const current = choices.includes(state.settings[id]) ? state.settings[id] : "";
-    // The effort select stays in the DOM as the source of truth for the harness
-    // cascade on the model pill (推理等级 row + chip), so keep it hidden here
-    // instead of showing a duplicate field in the advanced panel.
-    parts.push(`<label class="thinking-field" hidden><select id="effort-select" aria-label="推理等级"><option value="">Agent 默认</option>${choices.map((value) => `<option value="${escape(value)}"${value === current ? " selected" : ""}>${escape(value)}</option>`).join("")}</select></label>`);
+    parts.push(`<select id="effort-select" aria-label="推理等级"><option value="">Agent 默认</option>${choices.map((value) => `<option value="${escape(value)}"${value === current ? " selected" : ""}>${escape(value)}</option>`).join("")}</select>`);
   }
   for (const control of state.controls.options) {
     if (control === option || control.category === "model") continue;
@@ -261,12 +299,9 @@ function renderThinkingControls() {
       parts.push(`<label class="thinking-field">${escape(control.name || control.id)}<select data-setting="${escape(control.id)}"><option value="">Agent 默认</option>${control.options.map((entry) => `<option value="${escape(entry.value)}"${state.settings[control.id] === entry.value ? " selected" : ""}>${escape(entry.name || entry.value)}</option>`).join("")}</select></label>`);
     }
   }
-  // The host stores values for the visible entries:
-  // the model cascade on the model pill (模型 / 推理等级) and the permission
-  // picker, so these controls render without a composer surface.
   const fields = parts.join("");
   if (host.studioOptions !== fields) { host.innerHTML = fields; host.studioOptions = fields; }
-  renderHomeModes();
+  renderPermissions();
 }
 
 function renderModels() {
@@ -324,19 +359,16 @@ function renderModels() {
   };
   const official = models.filter((model) => !isRouted(model));
   const magpied = models.filter((model) => isRouted(model));
-  const renderGroup = (label, rows) => rows.length
-    ? `<optgroup label="${escape(label)}">${rows.map((model) => `<option value="${escape(model.id)}">${escape(entryLabel(model))}</option>`).join("")}</optgroup>`
-    : "";
+  const renderOptions = (rows) => rows.map((model) => `<option value="${escape(model.id)}">${escape(entryLabel(model))}</option>`).join("");
+  const renderGroup = (label, rows) => rows.length ? `<optgroup label="${escape(label)}">${renderOptions(rows)}</optgroup>` : "";
   const magpieBlock = renderGroup("Magpie", magpied);
-  // The upstream menu names the first group after the signed-in account ("DeepSeek 账号");
-  // other agents keep the neutral 官方模型 header.
-  const officialLabel = state.config?.agentType === "deepseek" ? "DeepSeek 账号" : "可用模型";
+  const officialBlock = state.config?.agentType === "deepseek" ? renderGroup("DeepSeek 账号", official) : renderOptions(official);
   const pending = state.probing || (initialCatalogPending && !capabilityAttempts.has(state.config?.id) && state.config?.supported !== false
     && automaticAgentDiscovery !== false && ["stopped", "starting", "ready"].includes(state.engine.state));
   const emptyGateway = Boolean(state.config?.viaMagpie && !models.length);
   const options = models.length
-    ? `${followsAgentDefault ? '<option value="">Agent 默认</option>' : ""}${renderGroup(officialLabel, official)}${magpieBlock}`
-    : `<option value="">${pending ? "正在读取模型…" : emptyGateway ? "暂无可用模型" : "默认模型"}</option>`;
+    ? `${followsAgentDefault ? '<option value="">Agent 默认</option>' : ""}${officialBlock}${magpieBlock}`
+    : `<option value="">${pending ? "正在读取模型…" : state.config?.authRequired ? "需登录" : emptyGateway ? "暂无可用模型" : "默认模型"}</option>`;
   if (picker.studioOptions !== options) { picker.innerHTML = options; picker.studioOptions = options; }
   picker.disabled = state.probing && !models.length;
   $("#refresh-models").disabled = state.probing || !state.config?.supported;
@@ -353,47 +385,55 @@ function renderModels() {
 function renderSessions() {
   const query = $("#recent-search").value.toLowerCase().trim();
   const legacyArchived = window.AgentStudioArchives?.legacyIds() || new Set();
-  const key = JSON.stringify([state.sessions.map((session) => [session.id, session.title, session.createdAt, session.status?.type, window.AgentStudioSessionState?.renameOf(session.id) || ""]), query, state.active?.id, state.engine.state === 'ready', window.AgentStudioSessionState?.favorites().join(",") || "", window.AgentStudioSessionState?.pins().join(",") || "", (window.AgentStudioSessionState?.deleted() || []).join(","), [...legacyArchived]]);
+  const store = window.AgentStudioSessionState;
+  const favorites = store?.favorites() || [], pins = store?.pins() || [], deleted = store?.deleted() || [];
+  const key = JSON.stringify([state.sessions.map((session) => [session.id, session.title, session.createdAt, session.status?.type, store?.renameOf(session.id) || ""]), query, state.active?.id, state.engine.state === 'ready', favorites, pins, deleted, [...legacyArchived]]);
   if (key === sessionsRenderKey) return;
   sessionsRenderKey = key;
   const list = $('#recent-list'), focused = list.contains(document.activeElement) ? document.activeElement : null;
   const focusType = focused?.dataset.session ? 'session' : focused?.dataset.rowMore ? 'rowMore' : 'historyGroup';
   const focusKey = focused?.dataset[focusType];
-  const store = window.AgentStudioSessionState;
-  const hidden = new Set([...(store?.deleted() || []), ...legacyArchived]);
+  const hidden = new Set([...deleted, ...legacyArchived]);
+  const favorite = new Set(favorites), pinned = new Set(pins);
   const displayName = (session) => store?.renameOf(session.id) || session.title || "Agent 对话";
-  const weight = (session) => store?.isPinned(session.id) ? 0 : store?.isFavorite(session.id) ? 1 : 2;
   const sessions = state.sessions.filter((session) => !hidden.has(session.id) && (!query || String(displayName(session)).toLowerCase().includes(query)))
-    .slice().sort((a, b) => weight(a) - weight(b) || String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+    .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
   $("#recent-count").textContent = `${sessions.length} 个会话`;
-  const day = new Date(); day.setHours(0, 0, 0, 0);
-  const yesterday = new Date(day); yesterday.setDate(yesterday.getDate() - 1);
   const groups = [
-    ["今天", (session) => Date.parse(session.createdAt) >= day.getTime()],
-    ["昨天", (session) => Date.parse(session.createdAt) >= yesterday.getTime() && Date.parse(session.createdAt) < day.getTime()],
-    ["更早", (session) => !Number.isFinite(Date.parse(session.createdAt)) || Date.parse(session.createdAt) < yesterday.getTime()],
+    { id: "pinned", label: "置顶", items: [] },
+    { id: "favorites", label: "收藏", items: [] },
+    { id: "recent", label: "", items: [] },
   ];
-  $("#recent-list").innerHTML = sessions.length
-    ? groups.map(([label, matches]) => {
-      const items = sessions.filter(matches);
-      if (!items.length) return "";
-      const expanded = Boolean(query) || !collapsedSessionGroups.has(label);
-      return `<section class="history-group"><button class="history-heading" data-history-group="${label}" type="button" aria-expanded="${expanded}">${label}${icon("chevron")}</button><div ${expanded ? '' : 'hidden'}>${items.map((session) => {
+  for (const session of sessions) {
+    const group = pinned.has(session.id) ? groups[0] : favorite.has(session.id) ? groups[1] : groups[2];
+    group.items.push(session);
+  }
+  list.innerHTML = sessions.length
+    ? groups.filter(({ items }) => items.length).map(({ id: groupId, label, items }) => {
+      const expanded = !label || Boolean(query) || !collapsedSessionGroups.has(groupId);
+      const heading = label ? `<button class="history-heading" data-history-group="${groupId}" type="button" aria-controls="history-${groupId}" aria-expanded="${expanded}">${label}${icon("chevron")}</button>` : "";
+      return `<section class="history-group" aria-label="${label || '最近对话'}">${heading}<div id="history-${groupId}" ${expanded ? '' : 'hidden'}>${items.map((session) => {
         const active = state.active?.id === session.id;
         const name = escape(displayName(session));
         const id = escape(session.id);
-        return `<div class="history-row"><button type="button" class="recent-card${active ? " active" : ""}" data-session="${id}" title="${name}"${active ? ' aria-current="true"' : ''}><span class="task-icon">${icon(store?.isPinned(session.id) ? "pin" : store?.isFavorite(session.id) ? "star" : "chat")}</span><span class="task-title">${name}</span><span class="task-when">${escape(relativeTime(session.createdAt))}</span></button><button type="button" class="archive-btn" data-row-more="${id}" aria-label="${name}的操作" aria-haspopup="menu" title="会话操作">${icon("dots")}</button></div>`;
+        const needsApproval = session.status?.type === "requestPermission";
+        const running = ["running", "initializing"].includes(session.status?.type);
+        const status = needsApproval ? "等待确认" : running ? "执行中" : "";
+        const when = relativeTime(session.createdAt);
+        const tail = status ? `<span class="history-signal" data-attention="${needsApproval}" title="${status}"><span class="sr-only">${status}</span></span>`
+          : `<span class="task-when">${escape(when)}</span>`;
+        return `<div class="history-row"><button type="button" class="recent-card${active ? " active" : ""}" data-session="${id}" title="${name}"${active ? ' aria-current="true"' : ''}><span class="task-title">${name}</span>${tail}</button><button type="button" class="archive-btn" data-row-more="${id}" aria-label="${name}的操作" aria-haspopup="menu" title="会话操作">${icon("dots")}</button></div>`;
       }).join("")}</div></section>`;
     }).join("")
     : `<p class="result-empty">${query ? '没有匹配的对话。' : state.engine.state === 'starting' ? '正在读取对话…' : '暂无对话。'}</p>`;
   if (focusKey) [...list.querySelectorAll('button')].find((button) => button.dataset[focusType] === focusKey)?.focus({ preventScroll: true });
 }
 
-const sessionStatusText = { sending: "正在提交", running: "执行中", requestPermission: "等待确认", initializing: "初始化中", failed: "执行失败" };
+const sessionStatusText = { sending: "正在提交", running: "执行中", requestPermission: "等待确认", initializing: "初始化中", failed: "执行失败", handoff: "交接待继续" };
 
 function relativeTime(value) {
   const time = Date.parse(value || "");
-  if (!Number.isFinite(time)) return "未知时间";
+  if (!Number.isFinite(time)) return "";
   const minutes = Math.max(0, Math.round((Date.now() - time) / 60000));
   if (minutes < 1) return "刚刚";
   if (minutes < 60) return `${minutes} 分钟前`;
@@ -402,26 +442,9 @@ function relativeTime(value) {
   return `${Math.round(hours / 24)} 天前`;
 }
 
-function renderConversationMeta(active) {
-  // Conversation header: the title line carries a small mode chip next to
-  // the title; the agent and model stay in the composer pill, and run state
-  // shows through the send/stop button.
-  const mode = $("#conversation-mode");
-  if (!mode) return;
-  if (!active) { mode.hidden = true; return; }
-  const modeEntry = state.modes.find((entry) => entry.id === state.selectedMode);
-  const modeLabel = modeEntry?.name || state.selectedMode || "";
-  mode.hidden = !modeLabel;
-  if (modeLabel) mode.innerHTML = `${icon("clock")}<span>${escape(modeLabel)}</span>`;
-  $("#conversation-search-toggle").hidden = false;
-  const handoffButton = $("#handoff-open");
-  handoffButton.hidden = !state.pendingHandoff && (state.running || !state.agents.some((agent) => canSelectAgent(agent) && agent.id !== active.configId));
-  handoffButton.textContent = state.pendingHandoff ? "继续交接" : "交接";
-}
-
 const conversationSearch = $("#conversation-search");
 const conversationSearchBox = $("#conversation-search-box");
-const conversationSearchToggle = $("#conversation-search-toggle");
+const conversationMore = $("#conversation-more");
 const conversationSearchNext = $("#conversation-search-next");
 let matchedTurn, searchSession;
 
@@ -445,15 +468,13 @@ function updateConversationSearch(step = 0, jump = false) {
 
 function setConversationSearch(open, { restoreFocus = false } = {}) {
   conversationSearchBox.hidden = !open;
-  conversationSearchToggle.setAttribute("aria-expanded", String(open));
+  syncLatestMessageButton();
   if (open) { conversationSearch.focus(); return; }
   conversationSearch.value = "";
   updateConversationSearch();
-  if (restoreFocus) conversationSearchToggle.focus();
+  if (restoreFocus) conversationMore.focus();
 }
-conversationSearchToggle.addEventListener("click", () => {
-  setConversationSearch(conversationSearchBox.hidden, { restoreFocus: !conversationSearchBox.hidden });
-});
+$("#conversation-search-close").addEventListener("click", () => setConversationSearch(false, { restoreFocus: true }));
 conversationSearch.addEventListener("input", () => { matchedTurn = undefined; updateConversationSearch(0, true); });
 conversationSearchNext.addEventListener("click", () => updateConversationSearch(1, true));
 conversationSearchBox.addEventListener("keydown", (event) => {
@@ -475,7 +496,7 @@ function closeTaskContext() {
 }
 taskContextDialog.addEventListener("cancel", closeTaskContext);
 $("#task-context-close").addEventListener("click", closeTaskContext);
-$("#task-context-open").addEventListener("click", async () => {
+async function openTaskContext() {
   if (taskContextDialog.open) return;
   const relay = state.multiAgent;
   const draft = { relay, sessionId: relay ? undefined : state.active?.id, revision: 0, locked: false, busy: true };
@@ -509,7 +530,7 @@ $("#task-context-open").addEventListener("click", async () => {
   } finally {
     draft.busy = false;
   }
-});
+}
 taskContextForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const draft = taskContextDraft;
@@ -672,13 +693,13 @@ function renderHandoffControls(draft) {
 function showPendingHandoff(draft, pending) {
   draft.pending = pending;
   state.pendingHandoff = pending;
+  renderConversationStatus();
   const labels = agentConnectionLabels(state.agents);
   handoffForm.elements.configId.replaceChildren(new Option(labels.get(pending.configId) || pending.configId, pending.configId));
   handoffForm.elements.model.replaceChildren(new Option(pending.model || "Agent 默认模型", pending.model || ""));
   handoffForm.elements.context.value = pending.context;
   setHandoffNotice(handoffStatus, "交接摘要已保存，继续时会核对原输入并沿用原标识。");
   renderHandoffControls(draft);
-  if (state.active) renderConversationMeta(state.active);
 }
 async function loadHandoffModels(draft) {
   const agent = state.agents.find((row) => row.id === handoffForm.elements.configId.value);
@@ -723,7 +744,7 @@ async function openHandoff() {
     if (!handoffCurrent(draft)) return;
     if (page.meta.pendingHandoff) { showPendingHandoff(draft, page.meta.pendingHandoff); return; }
     state.pendingHandoff = null;
-    renderConversationMeta(state.active);
+    renderConversationStatus();
     if (page.meta.status?.type !== "idle" || page.meta.latestGoal?.status === "active") throw new Error("请先等待当前回合结束或暂停持续目标。");
     draft.lastTurnId = page.turns.at(-1)?.id;
     if (!draft.lastTurnId) throw new Error("完成当前 Agent 的一个回合后即可交接。");
@@ -745,7 +766,6 @@ async function openHandoff() {
     }
   }
 }
-$("#handoff-open").addEventListener("click", () => { void openHandoff(); });
 $("#handoff-close").addEventListener("click", () => handoffDialog.close());
 handoffDialog.addEventListener("cancel", (event) => { if (handoffDraft?.busy) event.preventDefault(); });
 handoffForm.elements.configId.addEventListener("change", () => {
@@ -796,16 +816,15 @@ function messageCopyButton(id, label) {
   return `<button type="button" class="copy-reply message-copy" data-copy-turn="${escape(id)}" title="${label}">${icon("copy")}${icon("check")}<span class="sr-only" data-copy-label>${label}</span></button>`;
 }
 
-function renderToolActivity(turn, tools) {
+function renderToolActivity(turn, tools, agentName) {
   const activeTool = turn.finished ? null : tools.findLast((tool) => tool.status === "in_progress")
     || tools.findLast((tool) => tool.status === "pending");
   const failed = tools.filter((tool) => tool.status === "failed").length;
   const unfinished = turn.finished && tools.some((tool) => ["in_progress", "pending"].includes(tool.status));
   const title = (tool) => tool.title || tool.toolName || tool.toolCallId || "工具操作";
   const statuses = { completed: "已完成", failed: "失败", in_progress: turn.finished ? "未完成" : "执行中", pending: turn.finished ? "未完成" : "等待执行" };
-  const name = turn.agent && (displayAgentName(turn.agent.name) || turn.agent.name || "Agent");
   return `<details class="tool-activity" data-tool-turn="${escape(turn.id)}">
-    <summary><span class="tool-summary-line">${icon("terminal")}${name ? `<span class="tool-agent">${escape(name)}</span>` : ""}<span class="tool-summary">工具活动 <span class="tool-count">${tools.length} 项</span></span>
+    <summary><span class="tool-summary-line">${icon("terminal")}${agentName ? `<span class="tool-agent">${escape(agentName)}</span>` : ""}<span class="tool-summary">工具活动 <span class="tool-count">${tools.length} 项</span></span>
     ${activeTool ? `<span class="tool-status" data-status="${activeTool.status}">${statuses[activeTool.status]}</span>` : ""}
     ${failed ? `<span class="tool-status" data-status="failed">${failed} 项失败</span>` : ""}
     ${unfinished ? '<span class="tool-status">有步骤未完成</span>' : ""}${icon("chevron")}</span>
@@ -814,41 +833,80 @@ function renderToolActivity(turn, tools) {
   </details>`;
 }
 
-function renderConversation() {
-  const conversation = $("#conversation-view");
-  const home = $("#home-view");
-  const active = state.active;
-  if (searchSession !== active?.id) { searchSession = active?.id; setConversationSearch(false); }
-  conversation.hidden = !active;
-  home.hidden = Boolean(active);
-  $("#composer-area").hidden = false;
-  $("#breadcrumb").innerHTML = active ? `工作空间 <span>/</span> ${escape(active.title || "对话")}` : "工作空间 <span>/</span> 新对话";
-  $("#new-chat").classList.toggle("active", !active);
+const conversation = $("#conversation-view");
+const latestMessageButton = $("#conversation-latest");
+
+function distanceFromLatest() {
+  return conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop;
+}
+
+function syncLatestMessageButton() {
+  latestMessageButton.hidden = conversation.hidden || !conversationSearchBox.hidden || distanceFromLatest() < 80;
+}
+
+conversation.addEventListener("scroll", syncLatestMessageButton, { passive: true });
+new ResizeObserver(syncLatestMessageButton).observe(conversation);
+latestMessageButton.addEventListener("click", () => {
+  conversation.scrollTop = conversation.scrollHeight;
+  $("#prompt").focus({ preventScroll: true });
+  syncLatestMessageButton();
+});
+
+function renderComposerIntent() {
   const action = $("#action-button");
-  action.dataset.mode = state.running ? "stop" : "send";
-  action.setAttribute("aria-label", state.running ? "停止生成" : "发送消息");
-  action.innerHTML = icon(state.running ? "stop" : "arrow-up");
+  const label = state.running ? "停止生成" : state.multiAgent ? "发起协作" : "发送消息";
+  const mode = state.running ? "stop" : "send";
+  if (action.dataset.mode !== mode || !action.firstElementChild) {
+    action.dataset.mode = mode;
+    action.innerHTML = icon(state.running ? "stop" : "arrow-up");
+  }
+  action.setAttribute("aria-label", label);
+  action.title = state.running ? label : `${label}（Enter）`;
+  $("#prompt").placeholder = state.multiAgent ? "描述协作目标，或用 @ 分配步骤"
+    : state.active ? "继续对话，或用 @ 指派 Agent" : "输入任务，或用 @ 指派 Agent";
   action.classList.toggle("stop-mode", state.running);
   $("#composer-form").classList.toggle("running", state.running);
+}
+
+function renderConversationStatus(pending = findPendingPermission(), submitted = matchingSubmission()) {
+  const hasSubmittedTurn = submitted && includesSentTurn(state.turns, submitted.turnId);
+  const phase = pending ? "requestPermission" : state.running && submitted && (!hasSubmittedTurn || state.sessionStatus === "idle") ? "sending" : state.sessionStatus === "initializing" ? "initializing" :
+    state.running ? "running" : state.pendingHandoff ? "handoff" : state.sessionStatus === "failed" ? "failed" : "";
+  const sessionState = $("#session-state");
+  sessionState.hidden = !phase;
+  sessionState.dataset.phase = phase;
+  if (sessionState.textContent !== (sessionStatusText[phase] || "")) sessionState.textContent = sessionStatusText[phase] || "";
+  return hasSubmittedTurn;
+}
+
+function matchingSubmission() {
+  const submission = state.pendingSend;
+  return submission && submission.sessionId === state.active?.id && submission.turnId === state.turnId ? submission : null;
+}
+
+function renderConversation() {
+  const home = $("#home-view");
+  const active = state.active;
+  if (searchSession !== active?.id) { searchSession = active?.id; closeRowMenu(); setConversationSearch(false); }
+  conversation.hidden = !active;
+  $("#conversation-header").hidden = !active;
+  home.hidden = Boolean(active);
+  $("#composer-area").hidden = false;
+  $("#new-chat").classList.toggle("active", !active);
+  renderComposerIntent();
   renderAgents();
   window.AgentStudioCommands?.render();
   if (!active) {
     renderedTurns.clear();
     const messages = $("#messages");
     if (messages.childElementCount) messages.replaceChildren();
+    syncLatestMessageButton();
     return;
   }
-  $("#conversation-title").textContent = window.AgentStudioSessionState?.renameOf(active.id) || active.title || "Codex 对话";
+  updateConversationTitle();
   const pending = findPendingPermission();
-  const submitted = state.pendingSend?.sessionId === active.id && state.pendingSend.turnId === state.turnId ? state.pendingSend : null;
-  const hasSubmittedTurn = submitted && state.turns.some((turn) => turn.id === submitted.turnId || turn.userTurnId === submitted.turnId);
-  const phase = pending ? "requestPermission" : state.running && submitted && (!hasSubmittedTurn || state.sessionStatus === "idle") ? "sending" : state.sessionStatus === "initializing" ? "initializing" :
-    state.running ? "running" : state.sessionStatus === "failed" ? "failed" : "";
-  const sessionState = $("#session-state");
-  sessionState.hidden = !phase;
-  sessionState.dataset.phase = phase;
-  if (sessionState.textContent !== (sessionStatusText[phase] || "")) sessionState.textContent = sessionStatusText[phase] || "";
-  renderConversationMeta(active);
+  const submitted = matchingSubmission();
+  const hasSubmittedTurn = renderConversationStatus(pending, submitted);
   const blocks = [];
   if (state.historyCursor) blocks.push(`<button type="button" id="load-history" class="history-button" ${state.loadingHistory ? "disabled" : ""}>${state.loadingHistory ? "正在读取…" : "加载更早的消息"}</button>`);
   if (state.error) blocks.push(`<p class="error-note">${escape(state.error)}</p>`);
@@ -882,18 +940,23 @@ function renderConversation() {
       continue;
     }
     if (turn.role === "user") {
-      if (turn.desktopProjectContext) blocks.push(`<button class="text-button" data-chat-project-context="${escape(turn.id)}">本条项目资料 · v${turn.desktopProjectContext.revision}</button>`);
+      const projectContext = turn.desktopProjectContext
+        ? `<button type="button" class="text-button" data-chat-project-context="${escape(turn.id)}">项目资料 · v${turn.desktopProjectContext.revision}</button>`
+        : "";
       const sentAt = Date.parse(turn.timestamp || "") >= 0 ? new Date(turn.timestamp) : null;
       const timeLabel = sentAt ? `${String(sentAt.getHours()).padStart(2, "0")}:${String(sentAt.getMinutes()).padStart(2, "0")}` : "";
-      if (text) blocks.push(`<div class="message user" data-search-turn="${escape(turn.id)}"><div class="prompt-bubble markdown">${renderMarkdown(text, turn.id)}</div><div class="message-time">${timeLabel ? `<time datetime="${sentAt.toISOString()}">${timeLabel}</time>` : ""}${messageCopyButton(turn.id, "复制这条消息")}</div></div>`);
+      if (text) blocks.push(`<div class="message user" data-search-turn="${escape(turn.id)}"><div class="prompt-bubble markdown">${renderMarkdown(text, turn.id)}</div><div class="message-time">${projectContext}${timeLabel ? `<time datetime="${sentAt.toISOString()}">${timeLabel}</time>` : ""}${messageCopyButton(turn.id, "复制这条消息")}</div></div>`);
+      else if (projectContext) blocks.push(projectContext);
       if (turn.status === "canceled") blocks.push('<p class="stopped-note">已停止这一轮。</p>');
+      if (turn.status === "delivery_unknown") blocks.push('<p class="error-note">Agent 是否收到这条消息仍待确认。请先核对实际结果。</p>');
       continue;
     }
     if (turn.role !== "assistant") continue;
     const tools = (turn.items || []).filter((item) => item.type === "tool_call");
-    if (tools.length) blocks.push(renderToolActivity(turn, tools));
+    const agentName = turn.agent && (displayAgentName(turn.agent.name) || turn.agent.name || "Agent");
+    if (tools.length) blocks.push(renderToolActivity(turn, tools, text ? undefined : agentName));
     if (text || !turn.finished) {
-      const relayLabel = turn.agent ? `<div class="message-label${tools.length ? " sr-only" : ""}">${escape(displayAgentName(turn.agent.name) || turn.agent.name || "Agent")}</div>` : "";
+      const relayLabel = agentName && (text || !tools.length) ? `<div class="message-label">${escape(agentName)}</div>` : "";
       const canFork = turn.finished && turn.desktopSegmentId;
       blocks.push(`<div class="message assistant" data-search-turn="${escape(turn.id)}">${relayLabel}<div class="markdown">${renderMarkdown(text, turn.id)}</div>${turn.finished ? "" : '<span class="stream-caret"></span>'}${text || canFork ? `<div class="reply-actions">${text ? messageCopyButton(turn.id, "复制回复") : ""}${canFork ? `<button type="button" class="copy-reply" data-fork-turn="${escape(turn.id)}" data-fork-segment="${escape(turn.desktopSegmentId)}">从这条分叉</button>` : ""}</div>` : ""}</div>`);
     }
@@ -916,10 +979,13 @@ function renderConversation() {
     }).join("");
     blocks.push(`<div class="permission-card" data-request="${escape(request.requestId)}"><h3>需要你的决定</h3>${renderPermissionDetails(pending)}<div class="permission-actions">${options}</div></div>`);
   }
+  if (receiptRecovery && receiptRecovery.payload === submitted && !state.running) {
+    blocks.push(`<div class="error-note receipt-note" role="status"><span>${receiptRecovery.busy ? "正在核对送达…" : "尚未确认送达"}</span><button type="button" class="text-button" data-check-receipt ${receiptRecovery.busy ? "disabled" : ""}>核对提交</button><details><summary>错误详情</summary><p>${escape(receiptRecovery.error)}</p></details></div>`);
+  }
   const container = $("#messages");
   const top = conversation.scrollTop, height = conversation.scrollHeight;
   const sameSession = container.dataset.session === active.id;
-  const follow = !sameSession || height - top - conversation.clientHeight < 80;
+  const follow = !sameSession || distanceFromLatest() < 80;
   const openToolGroups = new Set(sameSession ? [...container.querySelectorAll(".tool-activity[open]")].map((node) => node.dataset.toolTurn) : []);
   const focusedTool = sameSession && document.activeElement?.matches(".tool-activity > summary")
     ? document.activeElement.parentElement.dataset.toolTurn : null;
@@ -945,6 +1011,7 @@ function renderConversation() {
     else if (follow && conversationSearchBox.hidden) conversation.scrollTop = conversation.scrollHeight;
     if (!conversationSearchBox.hidden) updateConversationSearch();
   }
+  syncLatestMessageButton();
 }
 
 function findPendingPermission() {
@@ -1024,30 +1091,42 @@ function probeAgentCapabilities(configId, { force = false } = {}) {
     capabilityAttempts.set(configId, Date.now());
     return bridge("chatRefresh", { configId, ...(force ? { force: true } : {}) });
   };
-  const saveCapabilities = (probe) => {
-    if (engine !== engineGeneration) return;
-    const ok = probe && !probe.error && !probe.authRequired;
-    if (ok) window.AgentStudioCommands?.invalidate(configId);
-    const saved = state.agents.find((agent) => agent.id === configId);
-    if (!saved || (!ok && !saved.viaMagpie)) return;
-    const wasSelectable = canSelectAgent(saved);
-    Object.assign(saved, agentCapabilities(ok ? probe : null), { fetchedAt: probe?.fetchedAt || Date.now() });
-    if (saved.viaMagpie && wasSelectable !== canSelectAgent(saved) && state.config?.id === configId) {
-      applyAgentCatalog(state.agents);
-      return;
-    }
-    saveAgentSnapshot(state.agents);
-    if (saved.viaMagpie && wasSelectable !== canSelectAgent(saved)) renderAgents();
-  };
   const work = (pending ? pending.work.catch(() => {}).then(start) : Promise.resolve().then(start)).then((probe) => {
-      saveCapabilities(probe);
+      if (engine === engineGeneration) updateAgentCapabilities(configId, probe);
       return probe;
     }, (error) => {
-      saveCapabilities(null);
+      if (engine === engineGeneration) updateAgentCapabilities(configId, null);
       throw error;
     }).finally(() => { if (capabilityProbes.get(configId)?.work === work) capabilityProbes.delete(configId); });
   capabilityProbes.set(configId, { work, force });
   return work;
+}
+function updateAgentCapabilities(configId, probe) {
+  const ok = probe && !probe.error && !probe.authRequired;
+  if (ok) window.AgentStudioCommands?.invalidate(configId);
+  const saved = state.agents.find((agent) => agent.id === configId);
+  if (!saved || (!ok && !saved.viaMagpie && !probe?.authRequired)) return;
+  const wasSelectable = canSelectAgent(saved);
+  const hadAuthRequired = saved.authRequired === true;
+  Object.assign(saved, agentCapabilities(ok ? probe : null), {
+    authRequired: probe?.authRequired === true,
+    fetchedAt: probe?.fetchedAt || Date.now(),
+  });
+  if (saved.viaMagpie && wasSelectable !== canSelectAgent(saved) && state.config?.id === configId) {
+    applyAgentCatalog(state.agents);
+    return;
+  }
+  saveAgentSnapshot(state.agents);
+  if (state.config?.id === configId) {
+    Object.assign(state, agentCapabilities(saved));
+    if (saved.authRequired || hadAuthRequired) state.capabilityIssue = saved.authRequired ? "这个 Agent 需要在原软件中登录" : "";
+    renderModels();
+  }
+  if (wasSelectable !== canSelectAgent(saved)) {
+    renderAgents();
+    window.AgentStudioCommands?.refreshMentions();
+    if (state.multiAgent) renderMultiAgentPanel();
+  }
 }
 function capabilitiesDue(agent, interval = capabilityRefreshInterval) {
   const last = capabilityAttempts.get(agent.id) ?? 0;
@@ -1174,10 +1253,9 @@ function newChat() {
   workspaceMoveDialog.close();
   window.AgentStudioCollaboration?.close();
   window.AgentStudioRuntime?.close();
-  window.AgentStudioSchedules?.close();
-  window.AgentStudioNotices?.close();
   stopPolling();
   state.active = null;
+  receiptRecovery = null;
   attachments.clear();
   state.pendingSend = null;
   state.pendingHandoff = null;
@@ -1194,9 +1272,10 @@ function newChat() {
   state.error = "";
   state.sessionStatus = undefined;
   $("#prompt").value = "";
+  setComposerMode(false);
   updatePromptCount();
   renderConversation();
-  if (state.config?.viaMagpie && !canSelectAgent(state.config)) applyAgentCatalog(state.agents);
+  if (state.config && !canSelectAgent(state.config)) applyAgentCatalog(state.agents);
   else renderAgents();
   renderProjects();
   renderSessions();
@@ -1212,8 +1291,6 @@ async function openSession(id, { keepAttachments = false } = {}) {
   window.AgentStudioCollaboration?.close();
   if (!keepAttachments) attachments.clear();
   window.AgentStudioRuntime?.close();
-  window.AgentStudioSchedules?.close();
-  window.AgentStudioNotices?.close();
   stopPolling();
   const generation = state.viewGeneration;
   state.error = "";
@@ -1223,10 +1300,15 @@ async function openSession(id, { keepAttachments = false } = {}) {
     if (generation !== state.viewGeneration) return;
     const read = await bridge("chatRead", { sessionId: id });
     if (generation !== state.viewGeneration) return;
+    if (state.active?.id !== id) setComposerMode(false);
     const saved = state.sessions.find((session) => session.id === id);
-    const config = state.agents.find((agent) => agent.id === (read.meta?.configId || saved?.configId));
-    if (!config) throw new Error("这个会话的 Agent 配置已不可用，请检查本地引擎设置");
-    const changedConfig = state.config?.id !== config.id;
+    const ownerId = read.meta?.configId || saved?.configId;
+    const config = state.agents.find((agent) => agent.id === ownerId) || {
+      id: ownerId || "", name: "原 Agent", supported: false,
+      unavailableReason: "原 Agent 未连接。你可以阅读历史，或选择其他 Agent 继续。",
+    };
+    if (!config.supported) state.error = config.unavailableReason || "原 Agent 未连接。你可以阅读历史，或选择其他 Agent 继续。";
+    const changedConfig = state.config !== config;
     if (changedConfig) {
       state.config = config;
       Object.assign(state, agentCapabilities(config));
@@ -1360,8 +1442,8 @@ async function sendMessage(text) {
   if (!draft && !files.length) return;
   if (attachments.busy) { toast("文件仍在读取，请稍后发送"); return; }
   text = messageWithFiles(draft, files);
-  if (state.running || preparingSend) return;
-  if (state.engine.state !== 'ready' || mentionsAgent && initialCatalogPending) {
+  if (state.running || preparingSend || receiptRecovery?.busy && receiptRecovery.payload.sessionId === state.active?.id) return;
+  if (state.engine.state !== 'ready' || initialCatalogPending && (mentionsAgent || !state.config?.supported)) {
     const view = state.viewGeneration;
     const status = $("#selection-status");
     status.textContent = "正在连接本地引擎…";
@@ -1380,7 +1462,8 @@ async function sendMessage(text) {
     selectComposerAgent(selected, { probe: false });
   }
   text = messageWithFiles(assignment.text, files);
-  if (!state.config?.supported) { toast("请先选择可用的 Agent"); return; }
+  if (state.config?.authRequired) { toast("请先在原软件登录当前 Agent"); return; }
+  if (!state.config?.supported) { toast("请先选择或连接 Agent"); return; }
   if (state.config.viaMagpie && !state.models.length) { toast("请先读取这个 Agent 的 Magpie 模型"); return; }
   const sessionId = state.active?.id || uuid();
   let turnId = uuid();
@@ -1399,6 +1482,7 @@ async function sendMessage(text) {
   if (state.pendingSend && JSON.stringify({ ...state.pendingSend, turnId }) === JSON.stringify(payload)) {
     turnId = state.pendingSend.turnId; payload.turnId = turnId;
   }
+  receiptRecovery = null;
   state.pendingSend = payload;
   window.AgentStudioCommands?.close();
   state.turnId = turnId;
@@ -1424,8 +1508,10 @@ async function sendMessage(text) {
     if (generation !== state.viewGeneration) return;
     stopPolling();
     state.running = false;
-    if (!$("#prompt").value) { $("#prompt").value = draft; attachments.restore(files); updatePromptCount(); }
-    setError(`${String(error)}\n如果结果未知，请刷新该会话核对，不要换一个 ID 重发。`);
+    const restored = !$("#prompt").value && !attachments.rows.length && !attachments.busy;
+    if (restored) { $("#prompt").value = draft; attachments.restore(files); updatePromptCount(); }
+    receiptRecovery = { payload, draft, files, restored, busy: false, error: String(error) };
+    await checkSendReceipt(receiptRecovery);
     return;
   }
   if (generation !== state.viewGeneration) return;
@@ -1453,11 +1539,11 @@ async function refreshSessions() {
   renderSessions();
 }
 
-function startPolling(sessionId, submittingTurnId) {
+function startPolling(sessionId, submittingTurnId, firstRead, recovered = false) {
   stopPolling();
   const generation = state.viewGeneration;
   const fastUntil = performance.now() + 2000;
-  let awaitingReceipt = Boolean(submittingTurnId);
+  let awaitingReceipt = Boolean(submittingTurnId) && !recovered;
   let firstOutput = false;
   let readAfterReceipt = false;
   let lastSnapshot;
@@ -1467,10 +1553,11 @@ function startPolling(sessionId, submittingTurnId) {
     clearTimeout(state.poll); state.poll = null;
     inFlight = true;
     try {
-      const read = await bridge("chatRead", { sessionId });
+      const read = firstRead || await bridge("chatRead", { sessionId });
+      firstRead = undefined;
       if (generation !== state.viewGeneration || state.active?.id !== sessionId) return;
       const latest = read.turns || [];
-      const submitted = submittingTurnId && latest.find((turn) => turn.id === submittingTurnId);
+      const submitted = submittingTurnId && latest.find((turn) => turn.role === "user" && turn.id === submittingTurnId);
       const reply = submittingTurnId && latest.find((turn) => turn.role === "assistant" && turn.userTurnId === submittingTurnId);
       if (awaitingReceipt && !submitted && !reply) return;
       if (reply?.items?.some((item) => item.type === "text" && item.text?.trim())) firstOutput = true;
@@ -1602,7 +1689,7 @@ const multiAgentExecution = $("#multiagent-execution");
 const multiAgentOptions = $("#multiagent-options");
 
 function renderMultiAgentPanel() {
-  multiAgentPanel.hidden = !state.multiAgent;
+  $("#collaboration-setup").hidden = !state.multiAgent;
   if (!state.multiAgent) { multiAgentPanel.open = false; return; }
   const supported = state.agents.filter(canSelectAgent);
   for (const entry of supported) {
@@ -1611,6 +1698,7 @@ function renderMultiAgentPanel() {
   }
   const count = supported.filter((entry) => state.multiParticipants.includes(entry.id)).length;
   multiAgentExecution.value = state.multiExecution;
+  $("#compose-parallel").hidden = state.multiExecution !== "parallel";
   $("#multiagent-execution-label").textContent = multiAgentExecution.selectedOptions[0].textContent;
   $("#multiagent-selection-label").textContent = count ? `已选 ${count} 位` :
     state.multiExecution === 'parallel' || state.multiParticipants.length ? '选择参与者' : '自动选人';
@@ -1652,14 +1740,15 @@ function renderMultiAgentPanel() {
 function setComposerMode(multi) {
   if (multi && !state.multiAgent) participantProbeAttempts.clear();
   state.multiAgent = multi;
-  $("#composer-mode-row").hidden = !multi;
-  $("#multiagent-toggle").setAttribute("aria-pressed", String(multi));
-  $("#mode-normal").setAttribute("aria-pressed", String(!multi));
   renderMultiAgentPanel();
+  renderComposerIntent();
 }
-$("#multiagent-toggle").addEventListener("click", () => setComposerMode(true));
-$("#mode-normal").addEventListener("click", () => setComposerMode(false));
-$("#parallel-compose").addEventListener("click", () => {
+$("#mode-normal").addEventListener("click", () => {
+  setComposerMode(false);
+  $("#prompt").focus({ preventScroll: true });
+});
+$("#home-connect").addEventListener("click", () => window.AgentStudioRuntime.open("agents"));
+$("#compose-parallel").addEventListener("click", () => {
   void window.AgentStudioParallel.open({
     goal: $("#prompt").value.trim(),
     projectId: state.selectedProject,
@@ -1810,40 +1899,45 @@ function closeRowMenu(restoreFocus = false) {
   const menu = document.querySelector(".row-menu");
   if (!menu) return;
   menu.remove();
+  if (menu.trigger?.hasAttribute("aria-haspopup")) menu.trigger.setAttribute("aria-expanded", "false");
   if (restoreFocus) menu.trigger?.focus({ preventScroll: true });
 }
-const openRowMenu = (session, x, y, trigger) => {
+function openSessionMenu(items, { x, y, trigger, alignEnd = false }) {
   closeRowMenu();
   const menu = document.createElement("div");
   menu.className = "row-menu";
   menu.setAttribute("role", "menu");
   menu.setAttribute("aria-label", "会话操作");
   menu.trigger = trigger;
-  for (const item of rowMenuItems(session)) {
+  for (const item of items) {
     if (item.sep) { const line = document.createElement("div"); line.className = "row-menu-sep"; menu.append(line); continue; }
     const node = document.createElement("button");
     node.type = "button";
     node.className = "row-menu-item" + (item.danger ? " danger" : "");
     node.setAttribute("role", "menuitem");
     node.innerHTML = `${icon(item.icon)}<span>${escape(item.label)}</span>` + (item.hint ? `<span class="row-menu-hint">${escape(item.hint)}</span>` : "");
-    node.addEventListener("click", () => { closeRowMenu(true); item.run(); renderSessions(); });
+    node.addEventListener("click", () => { closeRowMenu(true); item.run(); });
     menu.append(node);
   }
   document.body.append(menu);
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + "px";
+  if (trigger?.hasAttribute("aria-haspopup")) trigger.setAttribute("aria-expanded", "true");
+  menu.style.left = Math.max(8, Math.min(x - (alignEnd ? menu.offsetWidth : 0), window.innerWidth - menu.offsetWidth - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + "px";
-  const items = [...menu.querySelectorAll("button")];
-  items[0]?.focus({ preventScroll: true });
+  const buttons = [...menu.querySelectorAll("button")];
+  buttons[0]?.focus({ preventScroll: true });
   menu.addEventListener("keydown", (event) => {
-    const current = items.indexOf(document.activeElement);
+    const current = buttons.indexOf(document.activeElement);
     if (event.key === "Tab") { closeRowMenu(true); return; }
-    const index = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
-      event.key === "ArrowDown" ? (current + 1) % items.length :
-      event.key === "ArrowUp" ? (current + items.length - 1) % items.length : -1;
-    if (index >= 0) { event.preventDefault(); items[index].focus({ preventScroll: true }); }
+    const index = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 :
+      event.key === "ArrowDown" ? (current + 1) % buttons.length :
+      event.key === "ArrowUp" ? (current + buttons.length - 1) % buttons.length : -1;
+    if (index >= 0) { event.preventDefault(); buttons[index].focus(); }
   });
-};
-const rowMenuItems = (session) => {
+}
+const rowMenuItems = (session, { inConversation = false } = {}) => {
+  const move = { icon: "folder", label: "移动到工作区", run: () => void openWorkspaceMove(session.id) };
+  const archive = { icon: "archive", label: "归档会话", hint: "Ctrl+Shift+A", run: () => archiveConversation(session) };
+  if (inConversation) return [move, archive];
   const pinned = window.AgentStudioSessionState?.isPinned(session.id);
   const favorite = window.AgentStudioSessionState?.isFavorite(session.id);
   const project = state.projects.find((row) => row.id === session.projectId);
@@ -1854,13 +1948,29 @@ const rowMenuItems = (session) => {
     { sep: true },
     { icon: "copy", label: "复制 Session ID", run: () => { navigator.clipboard?.writeText(session.id).then(() => toast("Session ID 已复制")); } },
     ...(project ? [{ icon: "folder", label: "在文件夹显示", run: () => window.AgentStudioDesktop?.reveal(project.path).catch((failure) => toast(String(failure))) }] : []),
-    { icon: "folder", label: "移动到工作区", run: () => void openWorkspaceMove(session.id) },
+    move,
     { icon: "copy", label: "从最新回复分叉", run: () => void forkConversation(session.id) },
     { sep: true },
-    { icon: "archive", label: "归档会话", hint: "Ctrl+Shift+A", run: () => archiveConversation(session) },
+    archive,
     { icon: "trash", label: "删除会话", danger: true, run: () => deleteSessionWithEngine(session) },
   ];
 };
+conversationMore.addEventListener("click", (event) => {
+  if (!state.active) return;
+  event.stopPropagation();
+  if (conversationMore.getAttribute("aria-expanded") === "true") { closeRowMenu(true); return; }
+  const session = { ...state.active, projectId: state.selectedProject };
+  const items = [{ icon: "search", label: "在对话中查找", hint: "Ctrl+F", run: () => setConversationSearch(true) }];
+  const project = state.projects.find((row) => row.id === session.projectId);
+  if (project) items.push({ icon: "folder", label: "文件与差异", run: () => void window.AgentStudioReview?.open({ projectId: project.id, label: project.name, changes: true }) });
+  if (state.pendingHandoff || (!state.running && state.agents.some((agent) => canSelectAgent(agent) && agent.id !== session.configId))) {
+    items.push({ icon: "users", label: state.pendingHandoff ? "继续交接" : "交接给另一位 Agent", run: () => void openHandoff() });
+  }
+  const rect = conversationMore.getBoundingClientRect();
+  openSessionMenu([...items, { sep: true }, ...rowMenuItems(session, { inConversation: true })], {
+    x: rect.right, y: rect.bottom + 4, trigger: conversationMore, alignEnd: true,
+  });
+});
 // Real engine deletion: the tombstone only hides the row locally, the doc and
 // its content are removed through chatDelete. A failed engine call restores the
 // row so the list never lies about what still exists.
@@ -1913,19 +2023,48 @@ document.addEventListener("contextmenu", (event) => {
   if (!card) { closeRowMenu(); return; }
   const session = state.sessions.find((row) => row.id === card.dataset.session);
   if (!session) { closeRowMenu(); return; }
-  openRowMenu(session, event.clientX, event.clientY, card);
+  openSessionMenu(rowMenuItems(session), { x: event.clientX, y: event.clientY, trigger: card });
 });
 document.addEventListener("click", () => closeRowMenu());
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeRowMenu(true); });
+function updateConversationTitle() {
+  if (state.active) $("#conversation-title").textContent = window.AgentStudioSessionState?.renameOf(state.active.id) || state.active.title || "未命名对话";
+}
+window.addEventListener("zettra:sessions", () => {
+  renderSessions();
+  updateConversationTitle();
+});
 document.addEventListener("keydown", (event) => {
-  if (!state.active) return;
+  if (!state.active || document.querySelector("dialog[open]")) return;
   if (event.ctrlKey && event.altKey && event.key.toLowerCase() === "g") { event.preventDefault(); startRowRename(state.active); }
   if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "a") { event.preventDefault(); archiveConversation(state.active); }
 });
 // Leading-edge + trailing debounce: the first keystroke renders at once
 // (single dispatches and slow typing stay synchronous), fast bursts coalesce.
 let recentSearchTimer, recentSearchLast = 0;
-$("#recent-search").addEventListener("input", () => {
+const recentSearch = $("#recent-search");
+const recentTools = $("#recent-tools");
+const recentSearchToggle = $("#recent-search-toggle");
+function setRecentSearch(open) {
+  recentTools.hidden = !open;
+  recentSearchToggle.setAttribute("aria-expanded", String(open));
+  if (open) recentSearch.focus();
+  else {
+    recentSearchToggle.focus();
+    if (recentSearch.value) {
+      recentSearch.value = "";
+      renderSessions();
+    }
+  }
+}
+recentSearchToggle.addEventListener("click", () => setRecentSearch(recentTools.hidden));
+recentTools.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    setRecentSearch(false);
+  }
+});
+recentSearch.addEventListener("input", () => {
   clearTimeout(recentSearchTimer);
   const now = performance.now();
   if (now - recentSearchLast >= 120) { recentSearchLast = now; renderSessions(); return; }
@@ -1950,7 +2089,6 @@ $("#refresh-models").addEventListener("click", () => {
 $("#thinking-controls").addEventListener("change", (event) => {
   event.currentTarget.studioOptions = undefined;
   const field = event.target;
-  if (field.id === "mode-select") { state.selectedMode = field.value; return; }
   if (field.id === "effort-select") {
     state.settings[effortOption()?.id || "reasoning_effort"] = field.value;
     return;
@@ -1965,7 +2103,7 @@ $("#recent-list").addEventListener("click", (event) => {
     const session = state.sessions.find((row) => row.id === more.dataset.rowMore);
     if (session) {
       const rect = more.getBoundingClientRect();
-      openRowMenu(session, rect.right, rect.bottom + 4, more);
+      openSessionMenu(rowMenuItems(session), { x: rect.right, y: rect.bottom + 4, trigger: more });
     }
     return;
   }
@@ -1981,6 +2119,7 @@ $("#recent-list").addEventListener("click", (event) => {
   if (card) void openSession(card.dataset.session);
 });
 $("#messages").addEventListener("click", (event) => {
+  if (event.target.closest("[data-check-receipt]")) { void checkSendReceipt(receiptRecovery); return; }
   if (event.target.closest("#load-history")) { void loadOlderHistory(); return; }
   if (event.target.closest("[data-workspace-move-recovery]") && state.active) { void openWorkspaceMove(state.active.id); return; }
   const fork = event.target.closest("[data-fork-turn]");
@@ -2011,7 +2150,6 @@ document.addEventListener("click", (event) => {
   const action = event.target.closest("[data-action]")?.dataset.action;
   if (["projects", "agents", "extensions", "engine"].includes(action)) window.AgentStudioRuntime?.open(action);
 });
-$(".brand").addEventListener("click", (event) => { event.preventDefault(); newChat(); });
 $("#sidebar-toggle").addEventListener("click", () => {
   const collapsed = document.documentElement.classList.toggle("sidebar-collapsed");
   $("#sidebar-toggle").setAttribute("aria-expanded", String(!collapsed));
@@ -2051,7 +2189,14 @@ document.addEventListener("change", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") {
+  if (event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
+  if (document.querySelector("dialog[open]")) return;
+  const key = event.key.toLowerCase();
+  if (key === "f" && state.active && conversation.getClientRects().length) {
+    event.preventDefault();
+    closeRowMenu();
+    setConversationSearch(true);
+  } else if (key === "n") {
     event.preventDefault();
     newChat();
   }
@@ -2068,6 +2213,7 @@ window.addEventListener("agent-studio:runtime", (event) => {
     renderModels();
   }
   renderEngine();
+  renderAgentConnection();
   if (state.engine.state === "ready" && !wasReady) workspaceLoading = hydrateWorkspace();
 });
 $("#project-picker").addEventListener("change", (event) => {
@@ -2077,6 +2223,7 @@ $("#project-picker").addEventListener("change", (event) => {
 $("#home-mode-picker").addEventListener("change", (event) => { state.selectedMode = event.target.value; const label = event.target.selectedOptions[0]?.textContent || "默认权限"; toast("下一轮将使用 " + label); });
 // A provider import changes the catalog; re-read it so the picker shows it.
 window.addEventListener("agent-studio:providers", () => { workspaceLoading = hydrateWorkspace(); });
+window.addEventListener("agent-studio:agent-probe", ({ detail }) => updateAgentCapabilities(detail.id, detail.probe));
 
 for (const selector of ['#prompt', '.picker-select:has(> #agent-picker) > .picker-trigger', '.workbench-project > .picker-trigger', '#recent-search']) {
   for (const event of ['pointerdown', 'keydown', 'input']) $(selector).addEventListener(event, () => { void window.AgentStudioRuntime?.ensureReady().catch(() => {}); });
@@ -2119,12 +2266,14 @@ document.addEventListener('click', (event) => {
 
 installCommands({
   get: () => ({ config: state.config, activeControls: state.agents.find((agent) => agent.id === state.active?.configId)?.controls, controls: state.controls, settings: state.settings, active: state.active, turns: state.turns, latestGoal: state.latestGoal }),
-  toast, newChat, stop: stopGeneration,
+  toast, icon, newChat, stop: stopGeneration,
+  isCollaborating: () => state.multiAgent,
   mentions: () => agentMentions(state.agents),
   prepareAgents: () => window.AgentStudioRuntime.ensureReady().then(() => workspaceLoading),
-  action(name) {
-    const selectors = { relay: "#multiagent-toggle", parallel: "#parallel-compose", notes: "#task-context-open", attach: "#attach-files" };
-    $(selectors[name])?.click();
+  actions: {
+    relay: () => setComposerMode(true),
+    notes: openTaskContext,
+    attach: attachments.pick,
   },
   text(value) { $("#prompt").value = value; updatePromptCount(); },
   plan(id, value) { state.settings[id] = value; renderThinkingControls(); },

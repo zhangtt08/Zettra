@@ -12,11 +12,19 @@ import {prepareRestoredDesktopWorkflows} from './restored-workflows.mjs';
 const runtime=path.dirname(fileURLToPath(import.meta.url)),data=process.env.LODY_DATA_DIR;
 const machineFingerprint=process.env.ZETTRA_RESTORE_MACHINE;
 const validDigest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
-// Backups predating a stable compatibility marker carry only their build digest.
+// Bump this when persisted profile data changes incompatibly. Archive encryption
+// and the receiving runtime's staged activation proof are versioned separately.
+const profileDataVersion=1;
+// Backups predating the data version carry only their build digest.
 const supportedSourceRuntimes=new Set([
   'eaaeb9270ca6d867716ca9f8015390986a10da4521e8913d77169264cd7ee52b', // Zettra v1.13.30 Windows x64
   'a460a1e4268238c85dd6f1cc85fcaad1bfb95f8b36e53789e8bfa9640ca6991c', // Zettra v1.13.31 Windows x64
   '6b3bc18309bac0e63e08757288f88724aefdd64c13d3187068a7eff71c325b05', // Zettra v1.13.55 Windows x64
+  'cc20d56537c0fe1ae248eb27741ffc6d3eeec2714fbf1505bc3824e67f69791d', // v1.13.71–73
+  '9afd655c2eb487a5f0ce69d187b3816a87374c2950f60e40d32b1ac801a327e9', // v1.13.74
+  '66eea3aff710d005529529e5de28986d1a085d3e508c4b124357fa0ab43758bd', // v1.13.75
+  '153955b1a705ba8a6dea89a17604e9b36ecac02c037e2da88044bda732e6a013', // v1.13.76
+  '0da8c0378b8c2b055ff644fce49d55a686ece72d5df951dabcf2269a518e193e', // v1.13.77–78
 ]);
 const roots={codex:['sessions','archived_sessions'],'qoder-cn':['projects'],zcode:['.zcode/cli/rollout','.zcode/cli/db'],deepseek:['sessions']};
 const excluded=new Set(['run','locks','logs','npm-cache','desktop-backup-git']);
@@ -141,7 +149,7 @@ async function create(request,sourceRoot){
   try{
     const git=await snapshotManagedGit(sourceRoot,temporary.root),before=await inventory(sourceRoot);
     await assertConversationOperationsSettled(before.files,file=>file.source);
-    const metadata={format:'studio-profile/1',createdAt:new Date().toISOString(),sourceDataPath:sourceRoot,sourceDataRoots:[...new Set([sourceRoot,path.resolve(data)])],...(validDigest(machineFingerprint)?{sourceMachine:machineFingerprint}:{}),runtimeDigest:await runtimeDigest(),git:{repos:git.repos,worktrees:git.worktrees},excluded:['native configuration/authentication bindings','logs and downloadable npm cache']};
+    const metadata={format:'studio-profile/1',profileDataVersion,createdAt:new Date().toISOString(),sourceDataPath:sourceRoot,sourceDataRoots:[...new Set([sourceRoot,path.resolve(data)])],...(validDigest(machineFingerprint)?{sourceMachine:machineFingerprint}:{}),runtimeDigest:await runtimeDigest(),git:{repos:git.repos,worktrees:git.worktrees},excluded:['native configuration/authentication bindings','logs and downloadable npm cache']};
     const result=await writeBackupArchive({destination:request.destination,password:request.password,files:[...before.files,...git.files],directories:before.directories,metadata,confirmSource:async()=>{if((await inventory(sourceRoot)).fingerprint!==before.fingerprint)throw Error('备份期间资料目录变化，未确认此归档');}});
     return {...result,worktrees:git.worktrees.length,encrypted:true,complete:true};
   }finally{await temporary.cleanup();}
@@ -156,7 +164,9 @@ async function inspect(request,sourceRoot){
     if(meta.sourceMachine!==undefined&&!validDigest(meta.sourceMachine))throw Error('归档的机器标识无效');
     const currentRuntime=await runtimeDigest(),sameProfile=pathKey(path.resolve(meta.sourceDataPath))===pathKey(sourceRoot)&&(meta.sourceMachine===undefined||meta.sourceMachine===machineFingerprint),sameRuntime=meta.runtimeDigest===currentRuntime;
     const migrating=!sameProfile||request.migrate===true;
-    const restoreCompatible=sameRuntime||supportedSourceRuntimes.has(meta.runtimeDigest);
+    const restoreCompatible=meta.profileDataVersion===undefined
+      ? sameRuntime||supportedSourceRuntimes.has(meta.runtimeDigest)
+      : meta.profileDataVersion===profileDataVersion;
     const stagedProfile=path.join(archive.root,'data'),stage=path.dirname(archive.root);
     const summary={createdAt:meta.createdAt,files:archive.manifest.files.length,bytes:archive.manifest.files.reduce((sum,file)=>sum+file.size,0),worktrees:meta.git.worktrees?.length,sameProfile,sameRuntime,restoreCompatible,archiveSha256:archive.sha256,activationAllowed:false};
     let migration;
@@ -167,7 +177,7 @@ async function inspect(request,sourceRoot){
       if(request.action!=='inspect')migration=await resolveExternalMappings(request,summary,[...sourceDataRoots,sourceRoot,stage]);
     }
     if(request.action==='inspect')return summary;
-    if(!restoreCompatible)throw Error('此来源版本尚未验证恢复兼容性，未替换现有资料');
+    if(!restoreCompatible)throw Error('此备份的资料格式尚未支持恢复，未替换现有资料');
     await assertConversationOperationsSettled(archive.manifest.files,file=>path.join(archive.root,file.path));
     await restoreManagedGit(path.join(archive.root,'data'),archive.root,meta.git);
     await writeFile(path.join(stage,'stage.json'),JSON.stringify({version:2,gitLayout:'relative-worktrees-v1',sourceDataPath:sourceRoot,sourceDataRoots,...(migration?{archivedDataPath:meta.sourceDataPath,externalDestinations:migration.destinations}:{}),registeredWorktrees:meta.git.worktrees.map(row=>row.path),runtimeDigest:currentRuntime,archiveSha256:summary.archiveSha256,state:'verified-not-active',activationAllowed:false}),{flag:'wx',mode:0o600});retained=true;

@@ -4,6 +4,11 @@ export async function run({ assert, waitFor, lastCall }) {
   // the composer's probe behavior.
   const lastStart = () => [...window.__calls].reverse().find((entry) => entry.action === 'collaboration' && entry.payload?.action === 'start');
   const page = document.querySelector('#collaboration-page');
+  const clickRelayOperation = (selector) => {
+    const operations = page.querySelector('[data-relay-disclosure="actions"]');
+    if (!operations.open) operations.querySelector('summary').click();
+    operations.querySelector(selector).click();
+  };
   const input = (name, value) => { const node = page.querySelector(`[name="${name}"]`); node.value = value; node.dispatchEvent(new Event('input', { bubbles: true })); return node; };
   const afterTask = () => new Promise((resolve) => { const channel = new MessageChannel(); channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); }; channel.port2.postMessage(null); });
   document.querySelector('[data-action="collaboration"]').click();
@@ -31,7 +36,7 @@ export async function run({ assert, waitFor, lastCall }) {
   assert(page.textContent.includes('<img') && !page.querySelector('img, script'), 'collaboration goals and instructions render as escaped text');
   assert(page.querySelector('.relay-run-status')?.textContent.includes('指挥 Codex'), 'the run identifies the lead Agent');
   assert(page.querySelector('.relay-run-header h2')?.textContent.includes('合成协作目标') && page.querySelector('[data-relay-view]')?.classList.contains('primary-button'), 'the run puts the goal and the active conversation first');
-  page.querySelector('[data-relay-action="end"]').click();
+  clickRelayOperation('[data-relay-action="end"]');
   await waitFor(() => page.textContent.includes('已结束'), 'the planning-mode task can be ended before assignments exist');
   page.querySelector('[data-relay-new]').click();
   page.querySelector('[data-relay-mode]').click();
@@ -130,10 +135,10 @@ export async function run({ assert, waitFor, lastCall }) {
   window.__relayReading = false;
   document.querySelector('[data-action="collaboration"]').click();
   await waitFor(() => page.querySelector('[data-relay-action="end"]'), 'reopening restores the saved collaboration progress');
-  page.querySelector('[data-relay-action="end"]').click();
+  clickRelayOperation('[data-relay-action="end"]');
   await waitFor(() => page.textContent.includes('已结束'), 'ending a relay retains its conversation and completed assignments');
   assert(page.querySelector('[data-relay-view]') && !page.querySelector('[data-relay-action="resume"]'), 'ended relays remain inspectable and cannot silently resume');
-  page.querySelector('[data-relay-reuse]').click();
+  clickRelayOperation('[data-relay-reuse]');
   assert(page.querySelector('[name="goal"]').value.includes('合成协作目标') && page.querySelector('[name="instruction-1"]').value === '修改后的后续验证分工', 'reusing a relay copies its goal and assignments into an editable new draft');
   input('goal', '合成迟到的协作接受');
   window.__holdRelayStart = true; window.__releaseRelayStart = null;
@@ -154,7 +159,7 @@ export async function run({ assert, waitFor, lastCall }) {
   assert(page.scrollWidth <= page.clientWidth + 1, 'the visible collaboration detail stays within the standard or compact workspace width');
   window.__holdRelayResults = true; window.__releaseRelayResults = null; page.querySelector('[data-relay-results]').click();
   await waitFor(() => window.__releaseRelayResults, 'a result read can remain pending while a new plan is drafted');
-  page.querySelector('[data-relay-reuse]').click(); input('goal', '保持新的协作草稿');
+  clickRelayOperation('[data-relay-reuse]'); input('goal', '保持新的协作草稿');
   window.__holdRelayResults = false; window.__releaseRelayResults(); await afterTask();
   assert(page.querySelector('[name="goal"]').value === '保持新的协作草稿' && !page.querySelector('.relay-results'), 'a retired result read cannot replace the new draft or show old outputs in it');
   const history = page.querySelector('#relay-history'); history.value = window.__relayRun.id; history.dispatchEvent(new Event('change', { bubbles: true }));
@@ -177,12 +182,21 @@ export async function run({ assert, waitFor, lastCall }) {
   review.querySelector('[data-review-diff]').click();
   await waitFor(() => review.querySelector('#review-content').textContent.includes('+synthetic change'), 'tracked diff can be read without editing the file');
   review.querySelector('[data-review-list]').click(); await waitFor(() => review.querySelector('[data-review-file="binary.bin"]'), 'file list remains accessible after diff review');
-  review.querySelector('[data-review-file="binary.bin"]').click(); await waitFor(() => review.querySelector('#review-content').textContent.includes('二进制'), 'binary artifacts show metadata instead of executing or decoding them');
+  review.querySelector('[data-review-file="binary.bin"]').click();
+  await waitFor(() => review.querySelector('#review-preview').textContent.includes('二进制') && review.querySelector('#review-content').hidden,
+    'binary artifacts show metadata with the text preview closed');
   assert(review.scrollWidth <= review.clientWidth + 1, 'file review fits standard and compact windows');
   review.querySelector('[data-review-close]').click();
   page.querySelector('[data-parallel-open]').click(); const parallel = document.querySelector('#parallel-dialog');
   await waitFor(() => parallel.open && !parallel.querySelector('[data-parallel-new]').disabled, 'independent-worktree collaboration opens with the supported Agent catalog');
   parallel.querySelector('[data-parallel-new]').click();
+  const autoToggle = parallel.querySelector('[name="auto"]');
+  autoToggle.focus();
+  autoToggle.click();
+  assert(parallel.querySelectorAll('.parallel-auto legend').length === 1 && !parallel.querySelector('.parallel-assignments') &&
+    document.activeElement === parallel.querySelector('[name="auto"]'), 'parallel automatic assignment is a single focused switch that replaces manual fields');
+  parallel.querySelector('[name="auto"]').click();
+  assert(!parallel.querySelector('.parallel-auto') && parallel.querySelector('[name="agent-reviewer"]'), 'manual mode restores its reviewer without a duplicate automatic entry');
   const parallelInput = (field, value) => { const node = parallel.querySelector(`[name="${field}"]`); node.value = value; node.dispatchEvent(new Event('input', { bubbles: true })); };
   parallelInput('goal', '合成并行目标 <img src=x onerror=alert(1)>'); parallelInput('projectId', 'p-1'); parallelInput('agent-0', 'cfg-1'); parallelInput('agent-1', 'cfg-2');
   parallel.querySelector('[data-parallel-template]').click(); assert(parallel.querySelector('[name="reviewBudget"]').value === '1' && parallel.querySelector('[name="goal"]').value.includes('合成并行目标'), 'role template preserves the goal and opts into one bounded repair round');
@@ -219,10 +233,16 @@ export async function run({ assert, waitFor, lastCall }) {
   window.__failParallelStart = false; parallel.querySelector('#parallel-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await waitFor(() => parallel.querySelector('[data-parallel-action="pause"]'), 'a started parallel task exposes progress and scoped pause');
   assert(parallel.querySelectorAll('[data-project-review]').length === 3 && !parallel.querySelector('img'), 'each branch and reviewer have distinct file review entry points with escaped goals');
+  assert(parallel.querySelector('#parallel-history')?.closest('header') && !parallel.querySelector('.parallel-aside'), 'parallel task history uses the title bar and leaves all content width for the active task');
+  const branch = parallel.querySelector('[data-disclosure="branch-0"]');
+  assert(!branch.open && branch.querySelector('p').getBoundingClientRect().height === 0, 'branch instructions are disclosed while its actions stay visible');
+  branch.querySelector('summary').focus();
+  branch.querySelector('summary').click();
   parallel.querySelector('[data-project-review]').click(); await waitFor(() => review.open && review.querySelector('[data-review-file]'), 'branch file review uses the same registered-project reader');
   assert([...window.__calls].reverse().find((entry) => entry.action === 'projectReview').payload.projectId === 'lane-1', 'branch review carries the selected worktree identity');
   review.querySelector('[data-review-close]').click();
   parallel.querySelector('[data-parallel-action="pause"]').click(); await waitFor(() => parallel.querySelector('[data-parallel-action="resume"]'), 'pausing exposes explicit review-before-resume');
+  assert(parallel.querySelector('[data-disclosure="branch-0"]').open, 'expanded branch details survive a live task refresh');
   parallel.querySelector('[data-parallel-action="resume"]').click(); await waitFor(() => parallel.querySelector('[data-parallel-action="pause"]'), 'resuming retains the same task');
   parallel.querySelector('[data-parallel-results]').click(); await waitFor(() => parallel.querySelector('.markdown strong'), 'parallel visible results use the existing Markdown renderer');
   assert(!parallel.querySelector('.markdown script') && !window.__parallelXss, 'parallel results retain the existing sanitizer');
@@ -286,12 +306,20 @@ export async function run({ assert, waitFor, lastCall }) {
   window.__failRevision = false; parallel.querySelector('#parallel-revision-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); await waitFor(() => window.__parallelRun.reviewer.turnId === revisionId && !parallel.querySelector('#parallel-revision-form'), 'retrying the same draft submits one stable new revision identity');
   assert(window.__parallelRun.reviewer.sessionId === oldReview.sessionId && window.__parallelRun.reviewHistory[0].turnId === oldReview.turnId && !window.__parallelRun.acceptance, 'revision preserves the private conversation and old input while retiring acceptance');
   assert(!parallel.querySelector('.markdown'), 'old visible results cannot appear under the new reviewer input');
-  window.__parallelRun.state = 'completed'; window.__parallelRun.reviewer.phase = 'completed'; await window.AgentStudioParallel.open();
+  window.__parallelRun.state = 'completed'; window.__parallelRun.reviewer.phase = 'completed';
+  await waitFor(() => parallel.querySelector('.relay-run-status')?.textContent.includes('已完成，待验收'), 'parallel polling brings completed progress into the visible task');
+  const taskDetails = parallel.querySelector('[data-disclosure="task"]');
+  if (!taskDetails.open) taskDetails.querySelector('summary').click();
   parallel.querySelector('[data-parallel-reuse]').click();
   assert(parallel.querySelector('[name="goal"]').value.includes('合成并行目标') && parallel.querySelectorAll('fieldset').length === 3, 'parallel plan reuse copies assignments to a fresh draft');
   const parallelHistory = parallel.querySelector('#parallel-history'); parallelHistory.value = window.__parallelRun.id; parallelHistory.dispatchEvent(new Event('change', { bubbles: true }));
+  const candidatePanel = parallel.querySelector('[aria-label="成果验收"]');
+  assert(candidatePanel.querySelector('.primary-button[data-parallel-audit]') &&
+    candidatePanel.nextElementSibling === parallel.querySelector('.relay-steps'),
+    'completed parallel tasks present candidate changes before individual branches');
   parallel.querySelector('[data-parallel-audit]').click(); await waitFor(() => parallel.querySelector('.review-file-list li'), 'saved revision and checklist remain readable after plan reuse');
   parallel.querySelector('[data-parallel-results]').click(); await waitFor(() => parallel.querySelector('.markdown strong'), 'new reviewer results remain available after the revision');
+  parallel.querySelector('[data-disclosure="task"] > summary').click();
   parallel.querySelector('[data-context-toggle]').click(); await waitFor(() => parallel.querySelector('[name="contextNotes"]'), 'shared task notes have a dedicated context view');
   const notes = parallel.querySelector('[name="contextNotes"]'); notes.value = '新的共享约束 <img src=x onerror=alert(1)>'; notes.dispatchEvent(new Event('input', { bubbles: true }));
   const startsBefore = window.__calls.filter((entry) => entry.action === 'chatSend' || entry.action === 'parallel' && ['start', 'retry', 'revise'].includes(entry.payload.action)).length;
@@ -325,15 +353,20 @@ export async function run({ assert, waitFor, lastCall }) {
   window.AgentStudioCollaboration.close();
   document.querySelector('#new-chat').click();
   await waitFor(() => !document.querySelector('#home-view').hidden, 'back at the conversation home for the composer multi-agent flow');
-  const toggle = document.querySelector('#multiagent-toggle');
-  assert(toggle && toggle.getAttribute('aria-pressed') === 'false', 'the composer exposes a multi-agent toggle that defaults to off');
+  const setup = document.querySelector('#collaboration-setup');
+  assert(setup.closest('#composer-form'), 'collaboration controls share the composer surface');
+  const composeAction = (action) => {
+    document.querySelector('#commands-open').click();
+    document.querySelector('#command-menu [data-compose-action="' + action + '"]').click();
+  };
+  assert(setup.hidden, 'the composer starts with collaboration off');
   window.__nativeDuplicate = true;
   window.dispatchEvent(new CustomEvent('agent-studio:providers'));
   await waitFor(() => document.querySelector('#agent-picker [value="cfg-native-dsh"]'), 'the native configuration enters the catalog separately');
-  toggle.click();
+  composeAction('relay');
   const relayPanel = document.querySelector('#multiagent-panel');
   const relaySummary = relayPanel.querySelector('summary');
-  assert(toggle.getAttribute('aria-pressed') === 'true' && !relayPanel.hidden && !relayPanel.open &&
+  assert(!setup.hidden && !relayPanel.open &&
     relayPanel.querySelector('#multiagent-selection-label').textContent === '自动选人' &&
     relayPanel.getBoundingClientRect().height <= 40, 'enabling relay uses a one-line collapsed configuration');
   relaySummary.click();
@@ -367,7 +400,10 @@ export async function run({ assert, waitFor, lastCall }) {
   const toolbar = composer.querySelector('.composer-toolbar').getBoundingClientRect();
   const sendBounds = send?.getBoundingClientRect();
   const panelBounds = document.querySelector('#multiagent-panel').getBoundingClientRect();
-  assert(sendBounds && sendBounds.top >= toolbar.top && sendBounds.bottom <= innerHeight && panelBounds.bottom <= composer.getBoundingClientRect().top, 'expanded participants leave the entire send control in its toolbar at compact height: ' + JSON.stringify({ send: sendBounds?.toJSON(), toolbar: toolbar.toJSON(), panel: panelBounds.toJSON(), composer: composer.getBoundingClientRect().toJSON(), viewport: innerHeight }));
+  const promptBounds = composer.querySelector('#prompt').getBoundingClientRect();
+  assert(sendBounds && sendBounds.top >= toolbar.top && sendBounds.bottom <= innerHeight &&
+    panelBounds.bottom <= promptBounds.top && sendBounds.right <= toolbar.right,
+    'expanded participants leave both the prompt and the entire send control accessible');
 
   const maPrompt = document.querySelector('#prompt'); maPrompt.value = '合成多 Agent 目标 <img src=x onerror=alert(1)>'; maPrompt.dispatchEvent(new Event('input', { bubbles: true }));
   execution.focus();
@@ -397,8 +433,17 @@ export async function run({ assert, waitFor, lastCall }) {
   projectPicker.value = 'p-1';
   projectPicker.dispatchEvent(new Event('change', { bubbles: true }));
   maPrompt.value = '同一项目的两项工作';
+  const openManualBranches = () => {
+    if (setup.hidden) composeAction('relay');
+    if (!relayPanel.open) relaySummary.click();
+    execution.value = 'parallel';
+    execution.dispatchEvent(new Event('change', { bubbles: true }));
+    const button = document.querySelector('#compose-parallel');
+    assert(button.getBoundingClientRect().height > 0, 'manual assignment is reachable in parallel collaboration settings');
+    button.click();
+  };
   const sendsBeforeParallel = window.__calls.filter((entry) => entry.action === 'chatSend' || entry.payload?.action === 'start').length;
-  document.querySelector('#parallel-compose').click();
+  openManualBranches();
   await waitFor(() => parallel.open && parallel.querySelector('#parallel-form [name="goal"]:not(:disabled)'), 'the composer opens a new parallel task directly');
   assert(parallel.querySelector('[name="goal"]').value === maPrompt.value && parallel.querySelector('[name="projectId"]').value === 'p-1', 'the new task copies the composer goal and selected project');
   assert(parallel.querySelector('[name="agent-0"]').value !== parallel.querySelector('[name="agent-1"]').value && !parallel.querySelector('[name="instruction-0"]').value && !parallel.querySelector('[name="instruction-1"]').value, 'parallel drafting selects distinct Agents and leaves their work for explicit assignment');
@@ -408,7 +453,7 @@ export async function run({ assert, waitFor, lastCall }) {
   parallel.querySelector('[data-parallel-close]').click();
   await parallelClosed;
   assert(!parallel.open, 'closing the parallel editor returns to the unchanged composer');
-  document.querySelector('#parallel-compose').click();
+  openManualBranches();
   await waitFor(() => parallel.open && !parallel.querySelector('[name="instruction-0"]').disabled, 'the parallel draft reopens after returning to the composer');
   assert(parallel.querySelector('[name="instruction-0"]').value === '独立修复输入校验' && maPrompt.value === '同一项目的两项工作', 'both the existing branch assignment and the composer message are preserved');
   parallelInput('instruction-1', '独立补充回归测试');
@@ -418,14 +463,15 @@ export async function run({ assert, waitFor, lastCall }) {
   assert(projectRun.projectId === 'p-1' && projectRun.steps[0].instruction === '独立修复输入校验' && projectRun.steps[1].instruction === '独立补充回归测试', 'confirmed parallel scope and each branch assignment reach the same backend task');
   assert(!('auto' in projectRun) && !('participants' in projectRun) && !('leadId' in projectRun), 'manual parallel uses only the engine start contract');
   parallel.querySelector('[data-parallel-close]').click();
-  document.querySelector('#parallel-compose').click();
+  openManualBranches();
   await waitFor(() => parallel.open && parallel.querySelector('#parallel-form [name="auto"]:not(:disabled)'), 'parallel drafting can switch to Agent planning');
   const auto = parallel.querySelector('[name="auto"]');
   auto.checked = true;
   auto.dispatchEvent(new Event('change', { bubbles: true }));
   parallelInput('goal', '合成自动并行目标');
+  parallel.querySelector('.parallel-notes > summary').click();
   parallelInput('notes', '保留共享笔记');
-  assert(parallel.querySelector('[name="instruction-0"]').matches(':disabled'), 'hidden manual assignments do not block automatic submission');
+  assert(!parallel.querySelector('[name="instruction-0"]'), 'manual assignments do not block automatic submission');
   parallel.querySelector('button[form="parallel-form"]').click();
   await waitFor(() => lastStart()?.payload?.goal === '合成自动并行目标' && !parallel.open && !page.hidden, 'automatic parallel routes through collaboration planning and opens its task');
   const planned = lastStart().payload;

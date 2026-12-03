@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Zettra",
-  "version": "1.13.68",
+  "version": "1.13.83",
   "identifier": "local.agentstudio.desktop",
   "build": {
     "beforeDevCommand": "node scripts/prepare-ui.mjs",
@@ -22,7 +22,7 @@
         "shadow": true,
         "resizable": true,
         "center": true,
-        "backgroundColor": "#f6f7f4"
+        "backgroundColor": "#f9f9f7"
       }
     ],
     "security": {

@@ -395,7 +395,8 @@ export class AcpBinaryManager {
     signal.throwIfAborted();
     const kind = detectArchiveKind(entry.archive);
     if (kind === 'tar.gz') {
-      await pipeline(createReadStream(artifactPath), tar.x({ cwd: unpackDir }), { signal });
+      await tar.x({ input: createReadStream(artifactPath, { signal }), cwd: unpackDir });
+      signal.throwIfAborted();
       return;
     }
     if (kind === 'zip') {

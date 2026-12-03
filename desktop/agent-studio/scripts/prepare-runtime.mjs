@@ -76,6 +76,7 @@ await writeFile(path.join(destination, "NODE-LICENSE"), await officialFile("LICE
 // Include the workspace package licenses as well as the staged native packages.
 // This deliberately covers more packages than the tree-shaken CLI needs.
 const notices = ["Zettra local engine runtime — engine and npm dependency notices\n"];
+notices.push("Bundled CLI — Lody (Apache-2.0)\nUpstream: https://github.com/LodyAI/Lody\nZettra distributes a modified local build. License text: ENGINE-LICENSE\n");
 notices.push(`tinypool@${poolMetadata.version} (MIT) — desktop runtime override\n${await readFile(path.join(poolSource, "LICENSE"), "utf8")}`);
 async function licenses(modules) {
   for (const item of await readdir(modules, { withFileTypes: true })) {

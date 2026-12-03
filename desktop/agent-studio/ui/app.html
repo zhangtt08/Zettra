@@ -23,52 +23,43 @@
     <div class="studio">
       <aside class="sidebar" aria-label="主导航">
         <div class="brand-row">
-          <a href="#" class="brand" aria-label="Zettra 首页"><span class="brand-mark" aria-hidden="true"><img src="./zettra-mark.png" alt="" /></span><span class="brand-name">zettra</span></a>
+          <div class="brand"><span class="brand-mark" aria-hidden="true"><img src="./zettra-mark.png" alt="" /></span><span class="brand-name">zettra</span></div>
           <button class="icon-button" id="sidebar-toggle" aria-label="收起侧栏" aria-controls="sidebar-history" aria-expanded="true" data-icon="panel"></button>
         </div>
-        <button class="new-chat-button" type="button" id="new-chat" data-icon="compose" aria-label="新对话" title="新对话（Ctrl+N）"><span>新对话</span><kbd>Ctrl+N</kbd></button>
+        <button class="new-chat-button" type="button" id="new-chat" data-icon="compose" aria-label="新对话" title="新对话（Ctrl+N）"><span>新对话</span></button>
         <nav class="navigation" aria-label="主导航">
           <button class="nav-item" data-action="collaboration" data-icon="users" aria-label="协作任务" title="多 Agent 协作"><span>协作任务</span></button>
         </nav>
         <section class="sidebar-history" id="sidebar-history" aria-label="最近对话">
           <div class="workspace-heading">
             <span class="workspace-title">最近对话</span>
-            <span class="workspace-tools">
+            <button class="icon-button" type="button" id="recent-search-toggle" aria-label="搜索对话" title="搜索对话" aria-expanded="false" aria-controls="recent-tools" data-icon="search"></button>
+          </div>
+          <div class="workspace-tools" id="recent-tools" hidden>
               <label class="search-box"><span data-icon="search"></span><input id="recent-search" placeholder="搜索对话" aria-label="搜索历史对话" /></label>
               <button class="icon-button" id="refresh-sessions" aria-label="刷新会话列表" data-icon="refresh"></button>
-              <span id="recent-count" class="sr-only"></span>
-            </span>
           </div>
+          <span id="recent-count" class="sr-only"></span>
           <div id="recent-list" class="recent-list"></div>
         </section>
         <div class="sidebar-bottom">
+          <button type="button" class="sidebar-link update-link" id="update-open" data-icon="arrow-up" hidden><span>发现新版本</span></button>
           <button class="sidebar-link" id="runtime-open" data-icon="settings" aria-label="设置"><span>设置</span></button>
-          <div class="recent-footer" aria-live="polite"></div>
         </div>
       </aside>
       <main class="main-pane">
-        <header class="workbench-bar" aria-label="当前工作区">
-          <div class="picker-select workbench-project">
-            <button class="picker picker-trigger" type="button" aria-expanded="false" title="选择任务工作区"><span data-icon="folder"></span><span class="picker-value">默认工作区</span><span class="picker-chevron" data-icon="chevron"></span></button>
-            <select id="project-picker" aria-label="任务工作区" hidden><option value="">默认工作区</option></select>
-          </div>
-        </header>
-        <div id="breadcrumb" class="sr-only">工作空间 / 新对话</div>
         <section id="home-view" class="home-view">
           <div class="welcome">
-            <div class="hero-lockup"><img class="hero-logo" src="./zettra-mark.png" alt="" /><h1>开始一项任务</h1></div>
-            <p class="home-hint sr-only" id="home-hint" aria-live="polite"></p>
+            <h1>新对话</h1>
+            <p class="home-hint" id="home-hint" role="status" hidden></p>
           </div>
         </section>
-        <section id="conversation-view" class="conversation-view" hidden>
-          <div class="conversation-heading">
+        <header id="conversation-header" class="conversation-heading" hidden>
             <div class="conversation-titleline">
               <h1 id="conversation-title"></h1>
-              <span class="conversation-mode" id="conversation-mode" hidden></span>
               <div class="conversation-actions">
                 <span class="session-state" id="session-state" role="status" hidden></span>
-                <button type="button" id="handoff-open" class="text-button" hidden>交接</button>
-                <button type="button" id="conversation-search-toggle" class="conversation-iconbtn" aria-controls="conversation-search-box" aria-expanded="false" aria-label="搜索本对话内容" data-icon="search" hidden></button>
+                <button type="button" id="conversation-more" class="conversation-iconbtn" aria-label="会话操作" title="会话操作" aria-haspopup="menu" aria-expanded="false" data-icon="dots"></button>
               </div>
             </div>
             <div class="conversation-search" id="conversation-search-box" role="search" aria-label="搜索当前对话" hidden>
@@ -76,24 +67,20 @@
               <input id="conversation-search" placeholder="搜索已加载的消息" aria-label="搜索已加载的消息" />
               <span id="conversation-search-status" role="status"></span>
               <button type="button" id="conversation-search-next" class="text-button" disabled>下一个</button>
+              <button type="button" id="conversation-search-close" class="icon-button" aria-label="关闭对话搜索" data-icon="x"></button>
             </div>
-          </div>
+        </header>
+        <section id="conversation-view" class="conversation-view" aria-labelledby="conversation-title" hidden>
           <div id="goal-banner" class="goal-banner" hidden></div><div id="messages" class="messages" aria-live="polite"></div>
         </section>
         <div id="composer-area" class="composer-area">
+          <button type="button" id="conversation-latest" class="conversation-latest" aria-controls="conversation-view" hidden><span data-icon="arrow-down"></span>最新消息</button>
           <div id="selection-status" class="selection-status" role="status" hidden></div>
-          <div id="composer-mode-row" class="composer-mode-row" hidden>
-            <div class="composer-modes" role="group" aria-label="任务模式">
-              <button type="button" class="mode-chip" id="mode-normal" aria-pressed="true">对话</button>
-              <button type="button" class="mode-chip" id="multiagent-toggle" aria-controls="multiagent-panel" aria-pressed="false">接力</button>
-            </div>
-            <div class="composer-tools" role="group" aria-label="任务操作">
-              <button type="button" class="mode-chip" id="parallel-compose" data-icon="layers" aria-haspopup="dialog">并行任务</button>
-              <button type="button" class="mode-chip task-context-open" id="task-context-open" data-icon="document" aria-haspopup="dialog">任务约定</button>
-            </div>
-          </div>
-          <details id="multiagent-panel" class="multiagent-panel" hidden>
+          <form class="composer" id="composer-form">
+          <div class="collaboration-setup" id="collaboration-setup" hidden>
+          <details id="multiagent-panel" class="multiagent-panel">
             <summary class="multiagent-summary">
+              <span data-icon="users" aria-hidden="true"></span>
               <span id="multiagent-execution-label">顺序接力</span>
               <span id="multiagent-selection-label">自动选人</span>
               <span class="multiagent-chevron" data-icon="chevron"></span>
@@ -110,35 +97,40 @@
                 <legend>参与者</legend>
                 <div id="multiagent-options"></div>
               </fieldset>
+              <button type="button" class="text-button" id="compose-parallel" hidden>手动分配分支任务</button>
             </div>
           </details>
-          <form class="composer" id="composer-form">
+          <button type="button" class="icon-button" id="mode-normal" aria-label="退出协作模式" title="退出协作模式" data-icon="x"></button>
+          </div>
             <div id="attachment-list" class="attachment-list" hidden></div>
             <input type="file" id="attachment-input" accept=".txt,.md,.mdx,.json,.jsonl,.yaml,.yml,.toml,.ini,.csv,.tsv,.log,.js,.mjs,.cjs,.jsx,.ts,.tsx,.py,.rs,.go,.java,.kt,.c,.h,.cpp,.hpp,.cs,.css,.scss,.html,.xml,.svg,.sql,.sh,.ps1,.bat,.gitignore,.env" multiple hidden />
             <label class="sr-only" for="prompt">发送给 Agent 的消息</label>
-            <textarea id="prompt" rows="2" maxlength="25000" placeholder="描述任务，或输入 @ 指派 Agent"></textarea>
+            <textarea id="prompt" rows="2" autofocus maxlength="25000" placeholder="输入任务，或用 @ 指派 Agent"></textarea>
             <div id="command-menu" class="command-menu" role="listbox" aria-label="Agent 指令" hidden></div>
             <div class="composer-toolbar">
               <div class="composer-pickers">
-                <button class="attach-button add-button" type="button" id="commands-open" aria-label="打开任务菜单" title="指派、协作与附件" data-icon="plus"></button>
-                <button class="attach-button" type="button" id="attach-files" aria-label="添加文本或代码文件" title="添加文本或代码文件（最多 3 个）" data-icon="paperclip" hidden></button>
-                <div class="picker-select">
-                  <button class="picker picker-trigger" type="button" title="选择下一条消息使用的 Agent" aria-expanded="false"><span class="agent-initial" aria-hidden="true">A</span><span class="picker-value"></span><span class="picker-chevron" data-icon="chevron"></span></button>
-                  <select id="agent-picker" aria-label="选择 Agent" hidden></select>
-                </div>
-                <div class="picker-select model-pill" data-cascade='[{"label":"模型","select":"#model-picker","placeholder":"搜索模型…"},{"label":"推理等级","select":"#effort-select","effort":true}]' data-effort-chip="#effort-select">
-                  <button class="picker picker-trigger" type="button" title="选择模型与推理等级" aria-expanded="false"><span data-icon="cube"></span><span class="picker-value"></span><span class="picker-chevron" data-icon="chevron"></span></button>
-                  <select id="model-picker" aria-label="选择模型" hidden></select>
+                <button class="attach-button add-button" type="button" id="commands-open" aria-label="添加附件、指派或协作" title="添加附件、指派或协作" aria-controls="command-menu" aria-expanded="false" data-icon="plus"></button>
+                <div class="picker-select workbench-project">
+                  <button class="picker picker-trigger" type="button" aria-expanded="false" title="选择任务工作区"><span data-icon="folder"></span><span class="picker-value">默认工作区</span><span class="picker-chevron" data-icon="chevron"></span></button>
+                  <select id="project-picker" aria-label="任务工作区" hidden><option value="">默认工作区</option></select>
                 </div>
                 <div class="picker-select composer-permission">
                   <button class="picker picker-trigger" type="button" title="使用当前 Agent 的默认权限" aria-expanded="false" disabled><span data-icon="shield"></span><span class="picker-value">默认权限</span><span class="picker-chevron" data-icon="chevron"></span></button>
                   <select id="home-mode-picker" aria-label="选择权限模式" hidden disabled><option value="">默认权限</option></select>
                 </div>
+                <div class="picker-select model-pill">
+                  <button class="picker picker-trigger" type="button" aria-label="选择 Agent 和模型" aria-expanded="false"><span class="picker-agent"></span><span class="picker-value"></span><span class="picker-chevron" data-icon="chevron"></span></button>
+                  <select id="model-picker" aria-label="选择模型" hidden></select>
+                  <select id="agent-picker" aria-label="选择 Agent" hidden></select>
+                </div>
               </div>
-              <div class="composer-actions"><span id="prompt-count" class="prompt-count" hidden>0/25000</span><button type="button" class="send-button" id="action-button" data-mode="send" aria-label="发送消息" data-icon="arrow-up"></button></div>
+              <div class="composer-actions"><span id="prompt-count" class="prompt-count" hidden>0/25000</span><button type="button" class="send-button" id="action-button" data-mode="send" aria-label="发送消息" title="发送消息（Enter）" data-icon="arrow-up"></button></div>
             </div>
           </form>
-
+          <div class="composer-connect" id="composer-connect" hidden>
+            <p id="composer-connect-message" role="status">暂无可用 Agent</p>
+            <button type="button" id="home-connect" class="text-button">连接 Agent</button>
+          </div>
         </div>
       </main>
     </div>
